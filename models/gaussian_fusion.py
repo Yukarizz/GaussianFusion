@@ -5,6 +5,7 @@ Extends ContinuousSR's Gaussian splatting paradigm to multi-modal (visible + inf
 video fusion at arbitrary spatial resolution and temporal position.
 """
 
+import os
 import math
 import torch
 import torch.nn as nn
@@ -15,9 +16,14 @@ import models
 from models import register
 from models.temporal_attention import SinusoidalPosEmb
 from warp_utils import flow_warp
+try:
+    from .ifnet_rife import IFNet
+except ImportError:
+    from ifnet_rife import IFNet
 
 from gsplat.project_gaussians_2d import project_gaussians_2d
 from gsplat.rasterize_sum import rasterize_gaussians_sum
+from gsplat.rasterize import rasterize_gaussians
 
 class Sine(nn.Module):
     """SIREN 核心激活函数"""
@@ -184,10 +190,21 @@ class MultiScaleOffset(nn.Module):
     pyramid internally. Returns the accumulated offset at the finest resolution.
     """
 
-    def __init__(self, feat_ch, levels=6, specialized=2, n_convs=3, hidden=64):
+    def __init__(self, feat_ch, levels=6, specialized=2, n_convs=3, hidden=64,
+                 max_offset=0.0, clamp_mode='soft'):
         super().__init__()
         self.levels = levels
         self.specialized = min(specialized, levels)
+        # 累积偏移的硬上限（ps 网格像素单位，1 ps px = 2 输出像素 @scale=1）。
+        # 0 = 不限制（保持原行为）。金字塔每层把粗层偏移 ×2 累加，最粗层的
+        # 原始输出在最细层会被放大 2^(levels-1)（5 层即 16×，且共享头同时
+        # 贡献 4×/8×/16× 三项 ≈ 28×）。该残差头最后一层没有激活函数，
+        # 因此一旦出现正反馈就会指数发散：高斯中心飞出画布 → 渲染输出退化为
+        # 常量背景 → 梯度链断裂 → 训练「假收敛」。加硬边界即可阻断该正反馈。
+        self.max_offset = float(max_offset)
+        # soft: out = cap * tanh(off / cap) —— 平滑有界，梯度不会消失；
+        # hard: clamp —— 有界但边界处梯度为 0，会卡住优化（实测更慢）。
+        self.clamp_mode = clamp_mode
         # Finest `specialized` levels are independent (fine-level semantics differ
         # most); all coarser levels reuse a single shared instance.
         self.heads = nn.ModuleList(
@@ -227,6 +244,11 @@ class MultiScaleOffset(nn.Module):
                                        mode='bilinear', align_corners=False)
             head_idx = min(li, len(self.heads) - 1)
             res = self.heads[head_idx](f, coarse, t)
+            # 逐级限幅：阻断共享头的正反馈发散（见 __init__ 注释）。
+            # 注意：必须在 AOW 放大之前限幅，否则 res*w_map(w_map 最大 ~27)
+            # 会顶到最终上限并把梯度整段掐断。
+            if self.max_offset > 0 and self.clamp_mode == 'hard':
+                res = res.clamp(-self.max_offset, self.max_offset)
             # AOW modulation gates only the finest level's residual: coarse
             # levels already span the full displacement range, so scaling them
             # by w_map would over-amplify the accumulated offset.
@@ -236,6 +258,13 @@ class MultiScaleOffset(nn.Module):
                     fm = F.interpolate(fm, size=res.shape[-2:], mode='nearest')
                 res = res * fm
             off = res + coarse
+        # 最终累积偏移的边界：保证高斯中心不会飞出画布。
+        # 软约束（tanh）保留梯度，硬截断在边界处梯度为 0。
+        if self.max_offset > 0:
+            if self.clamp_mode == 'hard':
+                off = off.clamp(-self.max_offset, self.max_offset)
+            else:
+                off = self.max_offset * torch.tanh(off / self.max_offset)
         return off
 
 
@@ -274,6 +303,11 @@ class GaussianFusion(nn.Module):
     def __init__(self, encoder_spec, spynet_pretrained='sintel-final',
                  flow_model='spynet', searaft_pretrained=None,
                  n_feats=64, freeze_spynet=True, occ_threshold=1.0,
+                 ifnet=False, ifnet_out=False,
+                 flow_src='spynet', rife_onnx='/home/zeyang/vfi/rife49.onnx', rife_scale=1.0,
+                 flow_per_modality=True, ir_mid_warp_blend=0.0,
+                 ir_mid_mask_blend=0.0, vis_mid_from_rife=False,
+                 res_anchor_gauss=False,
                  gaussian_render_mode='blend', fb_confidence_scale=None,
                  fb_confidence_floor=0.2,
                  motion_force_dense=False,
@@ -297,7 +331,28 @@ class GaussianFusion(nn.Module):
                  multiscale_offset_levels=5,
                  multiscale_offset_specialized=2,
                  multiscale_offset_hidden=64,
-                 multiscale_offset_convs=3):
+                 multiscale_offset_convs=3,
+                 multiscale_offset_max=0.0,
+                 multiscale_offset_clamp='soft',
+            cov_temperature=10.0,
+            cra_temperature=10.0,
+            color_shift=2.0,
+            min_std_base=0.85,
+            opacity_head=False, alpha_pow=1.0, alpha_bias=4.0,
+            # Occlusion-aware rendering. alpha_composite swaps the
+            # normalised weighted average for gsplat's front-to-back alpha
+            # compositing (out = sum(a*T*c) / sum(a*T)). depth_head adds a
+            # per-Gaussian ordering value so 'in front' is learnable; it is
+            # zero-initialised, i.e. all Gaussians start at the same depth.
+            alpha_composite=False, depth_head=False,
+            shape_scale=1.0,
+            warp_inject=False,
+            warp_residual=False,
+            alpha_router=False,
+            mask_router=False,
+            warp_blend=False, warp_blend_init=0.25,
+            warp_gate_mode='learned', warp_motion_ref=6.0, warp_gate_max=0.6,
+            flow_sup_motion_gain=2.0, flow_sup_motion_ref=6.0):
         super().__init__()
         self.flow_model = flow_model
         self.occ_fusion_enabled = occ_fusion
@@ -314,6 +369,28 @@ class GaussianFusion(nn.Module):
         self.aow_window_cap = aow_window_cap
         # Learned correction on top of the frozen flow, see ResidualFlowHead.
         self.residual_flow = residual_flow
+        # Flow self-supervision knobs (see compute_flow_selfsup). They only
+        # shape the loss weights, never the network.
+        self.flow_sup_motion_gain = float(flow_sup_motion_gain)
+        self.flow_sup_motion_ref = float(flow_sup_motion_ref)
+        self._flow_cache = None       # (flow_01, flow_10, flow_res, vis_0, vis_N, tau)
+        # Debug hook: replace the learned Gaussian displacement with a known one
+        # (e.g. tau*flow). Lets us ask "is the offset head the ghosting culprit?"
+        # without retraining. None = normal behaviour.
+        self._offset_override = None
+        self._offset_scale = 1.0
+        # Debug hook: per-Gaussian colours [B, N, 3] on the ps grid. Used to
+        # measure how faithfully the splatter can reproduce a known image.
+        self._color_override = None
+        # Warped-pixel injection: hand the CGM output a geometrically warped
+        # version of the input frames (see module docstring). Zero-init keeps a
+        # warm-started checkpoint bit-identical until training moves it.
+        self.warp_inject = warp_inject
+        if warp_inject:
+            self.warp_inject_conv = nn.Conv2d(6, n_feats, kernel_size=3, padding=1)
+            nn.init.zeros_(self.warp_inject_conv.weight)
+            nn.init.zeros_(self.warp_inject_conv.bias)
+        self._flow_cache_armed = False
         if residual_flow:
             self.flow_residual_head = ResidualFlowHead(
                 in_channels=n_feats, hidden=residual_flow_hidden,
@@ -339,6 +416,8 @@ class GaussianFusion(nn.Module):
                 specialized=multiscale_offset_specialized,
                 n_convs=multiscale_offset_convs,
                 hidden=multiscale_offset_hidden,
+                max_offset=multiscale_offset_max,
+                clamp_mode=multiscale_offset_clamp,
             )
 
         self.n_feats = n_feats
@@ -394,6 +473,10 @@ class GaussianFusion(nn.Module):
 
         # Shared EDSR body (from encoder_spec)
         self.encoder_body = models.make(encoder_spec)
+        # 红外分支用独立 encoder 权重：encoder_body 若被 vis/ir 两个分支共享调用，
+        # DDP 的 reducer 会把同一参数标记 ready 两次 -> backward 报
+        # "Expected to mark a variable ready only once"。
+        self.encoder_body_ir = models.make(encoder_spec)
 
         # --- Temporal cross-attention (learnable, τ-conditioned) ---
         self.temporal_attn = models.make({
@@ -458,6 +541,204 @@ class GaussianFusion(nn.Module):
             nn.Conv2d(self.gau_feats // 2, 2, kernel_size=1),
         )
 
+        # ---- Flow-warp residual gate (ghosting fix, verified at inference) ----
+        # 渲染通路的重建在运动区不如一次直接的半程光流 warp：实测 5 个大运动
+        # 片段上 model 的 |err| 0.1997 > warp 0.1628，PSNR 18.55 < 19.90。
+        # 说明高斯重建在"把物体搬到中间位置"这件事上是有损的。这里把
+        #   warp_ref = 0.5*(warp(V0, -tau*F01) + warp(VN, -(1-tau)*F10))
+        # 作为几何基准，用一个逐像素门控 g 与渲染结果融合：
+        #   out = (1-g)*render + g*warp_ref
+        # 末层零初始化 + bias=logit(warp_blend_init)：初始 g 恒等于
+        # warp_blend_init，即开箱即为实测最优点（0.25，三个指标同时不变差），
+        # 之后可由训练改为逐像素自适应。
+        self.warp_blend = warp_blend
+        self.warp_blend_init = float(warp_blend_init)
+        # 'learned' : per-pixel conv gate, init = warp_blend_init
+        # 'motion'  : gate = clamp(|flow| / warp_motion_ref, 0, warp_gate_max) --
+        #             defer to the warp only where things actually move, so the
+        #             static regions keep the (better) cross-modal fusion. This
+        #             is what makes the warp injection a Pareto win instead of a
+        #             trade of ->tgt against ->gt.
+        self.warp_gate_mode = warp_gate_mode
+        self.warp_motion_ref = float(warp_motion_ref)
+        self.warp_gate_max = float(warp_gate_max)
+        # Only build the learned gate for the 'learned' mode; an unused conv
+        # head would be a dead parameter under DDP.
+        if warp_blend and warp_gate_mode == 'learned':
+            self.warp_gate = nn.Sequential(
+                nn.Conv2d(6, 16, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(16, 1, kernel_size=3, padding=1),
+            )
+            nn.init.zeros_(self.warp_gate[-1].weight)
+            p0 = min(max(float(warp_blend_init), 1e-4), 1.0 - 1e-4)
+            nn.init.constant_(self.warp_gate[-1].bias, math.log(p0 / (1.0 - p0)))
+
+        # ---- Warp-and-fuse base + learned residual (ghosting fix) ----
+        # 实测（experiments/diag/probe_warpfull.py，30 段 × 4 样本，全画幅）：
+        #   warpT = maxY( 0.5*warp(V0)+0.5*warp(VN),  0.5*warp(I0)+0.5*warp(IN) )
+        #   即"按目标定义的方式，把两端运动补偿后再融合"，在模型自己的训练目标
+        #   上 ->tgt 29.23 vs 模型 26.01（+3.21 dB），前 10% 运动像素 20.85 vs
+        #   19.32（+1.53 dB）。静态区 warpT 与目标恒等。也就是说渲染通路在自己
+        #   的目标上还留着 3 dB，全部浪费在"重新学一遍确定性融合"上。
+        # 因此把 warpT 直接当作输出基座，网络只学残差：
+        #   out = warpT + res_head([render, warpT, Wv, Wi])
+        # 末层零初始化 => 第 0 步 out ≡ warpT，训练只能在此基础上变好。
+        self.warp_residual = warp_residual
+        # RIFE-style interpolator. See models/ifnet_rife.py: it regresses the
+        # flow at tau directly (coarse to fine) and emits the occlusion mask,
+        # instead of halving a frozen endpoint flow. Measured motive: on the 12
+        # clean large-motion windows RIFE's own interpolation scores 27.10 dB /
+        # 0.0981 LPIPS / ghost 0.430 while this model scores 23.26 / 0.2388 /
+        # 0.647 -- the 3.8 dB and two thirds of the ghosting live in the
+        # interpolation, not in the fusion rule.
+        # Pretrained flow: RIFE-4.9's exported weights, replayed in torch (see
+        # models/rife_flow.py). Frozen on purpose -- it is the only motion model
+        # here that was not trained from scratch on 30 clips.
+        self.flow_src = flow_src
+        self.flow_per_modality = bool(flow_per_modality)
+        # 0.0 = infrared comes only from the decoder (old behaviour); 1.0 = only
+        # from the anchors warped with the infrared's own flow.
+        self.ir_mid_warp_blend = float(ir_mid_warp_blend)
+        # 0.0 = average the two infrared warps 0.5/0.5 (double exposure on the
+        # occluded side); 1.0 = use RIFE's own blend mask instead.
+        self.ir_mid_mask_blend = float(ir_mid_mask_blend)
+        # Replace the decoder's visible channel by RIFE's own synthesized
+        # middle frame. Free: that tensor comes out of the same forward pass
+        # that produced the flow, and it is ~1 dB better than our decoder.
+        self.vis_mid_from_rife = bool(vis_mid_from_rife)
+        # When True the residual head corrects the Gaussian render instead of
+        # the warp mean, i.e. the render becomes the generator. Wired through
+        # the constructor so a config can select it.
+        self.res_anchor_gauss = bool(res_anchor_gauss)
+        self._ir_mid = None
+        self._ir_mask = None
+        self._vis_mid = None
+        if flow_src == 'rife':
+            from .rife_flow import RifeFlow
+            self.rife = RifeFlow(rife_onnx, scale=rife_scale)
+        else:
+            self.rife = None
+        self.use_ifnet = bool(ifnet)
+        self.ifnet_out = bool(ifnet_out)
+        self.ifnet = IFNet() if self.use_ifnet else None
+        self._ifnet_mask = None
+        self._ifnet_cands = None
+        # Endpoint-warp cache for the selection loss in train.py. Armed right
+        # before a forward, filled once (the tau2 pass cannot overwrite it) and
+        # cleared again, so no graph survives across iterations.
+        self._warp_pair = None
+        self._warp_pair_armed = False
+        if warp_residual:
+            self.res_head = nn.Sequential(
+                nn.Conv2d(18, 64, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(64, 32, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(32, 3, kernel_size=3, padding=1),
+            )
+            nn.init.zeros_(self.res_head[-1].weight)
+            nn.init.zeros_(self.res_head[-1].bias)
+
+        # ---- Endpoint alpha-router (the ghosting fix) ----
+        # Replaces the constant 0.5 blend of the two endpoint warps with a
+        # per-pixel decision. Zero-init + zero bias => alpha = 0.5 at step 0,
+        # so the model starts exactly at the old warpT base and can only move
+        # away from it by lowering the loss.
+        self.alpha_router = bool(alpha_router)
+        self._ar_cache = None
+        self._mask_map = None
+        if self.alpha_router:
+            self.ar_head = nn.Sequential(
+                nn.Conv2d(6, 48, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(48, 24, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(24, 1, kernel_size=3, padding=1),
+            )
+            nn.init.zeros_(self.ar_head[-1].weight)
+            nn.init.zeros_(self.ar_head[-1].bias)
+
+        # ---- Layer-assignment mask router ----
+        # Replaces the constant 0.5 blend with a per-pixel LAYER decision:
+        #   wv = m*w0 + (1-m)*wn ,  wi = m*i0 + (1-m)*inn
+        # m is supervised from the GT middle frame at train time (see
+        # FusionLoss.lambda_mask) and predicted from the endpoints at test time.
+        # Zero-init last layer => m = 0.5 at step 0 => bit-identical to warpT.
+        self.mask_router = bool(mask_router)
+        if self.mask_router:
+            # Trunk runs at half resolution (the OOM fix), but it now emits a
+            # 8-ch FEATURE instead of a decision. The decision is taken at
+            # full resolution by mask_refine.
+            self.mask_head = nn.Sequential(
+                nn.Conv2d(8, 32, 3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(32, 32, 3, padding=2, dilation=2),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(32, 32, 3, padding=4, dilation=4),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(32, 8, 3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+            )
+            # Deliberately narrow: the trunk already carries broad context, so
+            # the refine stage only needs the trunk feature plus the full-res
+            # evidence that distinguishes the two layers (yv0, yvN, dg).
+            # 19->8->1 keeps the added activation at ~20 MB/batch; 24->16->1
+            # OOMed with only ~200 MB of headroom on an 11 GB card.
+            self.mask_refine = nn.Sequential(
+                nn.Conv2d(8 + 3, 4, 3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(4, 1, 3, padding=1),
+            )
+            nn.init.zeros_(self.mask_refine[-1].weight)
+            nn.init.zeros_(self.mask_refine[-1].bias)
+
+        # ---- Per-Gaussian opacity head (ghosting fix) ----
+        # 渲染器是 Σ(w·c)/Σw 的加权平均：任一像素会被 5~9 个高斯平均，车体
+        # 边缘必然被路面颜色稀释成"半透明"。给每个高斯一个可学的不透明度 α，
+        # 渲染时用 α^k 作权重，等价于对"谁该主导这个像素"做 soft-argmax，
+        # 平均退化为选择。末层 zero-init + bias=alpha_bias -> 初始 α≈0.98，
+        # 第 0 步与旧 pipeline（opacity≡1）几乎等价。
+        self.shape_scale = float(shape_scale)
+        self.opacity_head = opacity_head
+        self.alpha_pow = float(alpha_pow)
+        self.alpha_bias = float(alpha_bias)
+        self._alpha_half = None   # regularizer, set during rendering
+        self._alpha_mean = None
+        self._alpha_regs = []     # reset every forward()
+        if opacity_head:
+            self.conv_opacity = nn.Sequential(
+                nn.Conv2d(self.gau_feats + 1, self.gau_feats, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(self.gau_feats, self.gau_feats // 2, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(self.gau_feats // 2, 1, kernel_size=1),
+            )
+            last_op = self.conv_opacity[-1]
+            nn.init.zeros_(last_op.weight)
+            # NOTE: bias stays 0. alpha_bias is added at use time
+            # (sigmoid(logit + alpha_bias)), so initialising the bias to
+            # alpha_bias too would double-count it (sigmoid(8)=0.9997 instead
+            # of 0.982) and freeze the head at saturation.
+            nn.init.zeros_(last_op.bias)
+
+        self.alpha_composite = bool(alpha_composite)
+        self.depth_head = bool(depth_head)
+        self._depth_mean = None
+        if depth_head:
+            # Same trunk as conv_opacity, one output channel. Zero-init last
+            # layer => every Gaussian starts at depth 0, so the composite is
+            # order-agnostic until reconstruction loss asks for an ordering.
+            self.conv_depth = nn.Sequential(
+                nn.Conv2d(self.gau_feats + 1, self.gau_feats, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(self.gau_feats, self.gau_feats // 2, kernel_size=3, padding=1),
+                nn.LeakyReLU(0.1, inplace=True),
+                nn.Conv2d(self.gau_feats // 2, 1, kernel_size=1),
+            )
+            nn.init.zeros_(self.conv_depth[-1].weight)
+            nn.init.zeros_(self.conv_depth[-1].bias)
+
         # Full-resolution color head (inference-only switch full_res_color=True).
         # Operates on F_tau at full res (before PixelUnshuffle) to preserve small
         # moving-object details that the coarse ps grid averages away.
@@ -491,6 +772,36 @@ class GaussianFusion(nn.Module):
         # Input : [Sigma_0, Sigma_N, tau] = 3 + 3 + 1 = 7 dims
         # Output: logits over the Covariance Prior Bank (K = 730)
         self.cra_projection = nn.Linear(3 * 2 + 1, num_prior_kernels)
+        # 协方差字典选择的温度。
+        # 原实现 `softmax(similarity, dim=0)` 没有温度：similarity 的尺度很小，
+        # 730 个先验基的权重近乎均匀/坍缩到全零基 → 协方差恒为 0 →
+        # 半径被 min_std 锁死（所有高斯一样大），边缘细节被平均掉。
+        # 改用余弦相似度 + 可学习温度，让每个高斯真正选出不同的先验。
+        # DEAD_HEADS_FROZEN: 这两个头在当前配置下不进计算图（grad is None），
+        # DDP(static_graph=True) 要求所有注册参数都参与图 -> 冻结它们。
+        for _dead in (getattr(self, 'conv_offset', None),
+                     getattr(self, 'conv_color_full', None)):
+            if _dead is not None:
+                for _p in _dead.parameters():
+                    _p.requires_grad_(False)
+        self.cov_temperature = nn.Parameter(torch.tensor(float(cov_temperature)))
+        self.cra_temperature = nn.Parameter(torch.tensor(float(cra_temperature)))
+        # 温度<=0 时走 legacy 分支，这两个 Parameter 根本不会被引用 -> 无梯度
+        # -> DDP 启动即报错。关掉时冻结它们。
+        if float(cov_temperature) <= 0:
+            self.cov_temperature.requires_grad_(False)
+        if float(cra_temperature) <= 0:
+            self.cra_temperature.requires_grad_(False)
+        # sigmoid(logits - color_shift): 2.0 = legacy bias, 0.0 = neutral.
+        self.color_shift = float(os.environ.get('OVERFIT_COLOR_SHIFT',
+                                             str(color_shift)))
+        # 高斯标准差下限（输出像素）。默认 0.85/1.0 与 2px 网格间距相比过大，
+        # 每个高斯会覆盖约 3 倍间距 -> 过度重叠 -> 糊。可调以测试更锐的方案。
+        self.min_std_base = float(os.environ.get('OVERFIT_MIN_STD_BASE',
+                                             str(min_std_base)))
+        # 全局协方差缩放（可学习）：让模型自行决定高斯该多大
+        self.cov_scale = nn.Parameter(torch.tensor(
+            float(os.environ.get('OVERFIT_COV_SCALE_INIT', '1.0'))))
         self.background = None  # Lazy init on correct device
         self._temporal_reg_loss = None
         self._temporal_stats = {}
@@ -536,8 +847,8 @@ class GaussianFusion(nn.Module):
         f_ir = self.head_ir(ir)    # [B, 64, H, W]
 
         # Shared body
-        feat_vis = self.encoder_body(f_vis)  # [B, 64, H, W]
-        feat_ir = self.encoder_body(f_ir)    # [B, 64, H, W]
+        feat_vis = self.encoder_body(f_vis)      # [B, 64, H, W]
+        feat_ir = self.encoder_body_ir(f_ir)    # [B, 64, H, W]
 
         return feat_vis, feat_ir
 
@@ -591,7 +902,7 @@ class GaussianFusion(nn.Module):
         # Forces gradient to push UP (away from sigmoid saturation at 0)
         color_map = self.conv_color(param_feat)
         color_all = torch.sigmoid(
-            color_map.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 3) - 2.0
+            color_map.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 3) - self.color_shift
         )
 
         # Covariance via dictionary (same mechanism as ContinuousSR)
@@ -600,14 +911,21 @@ class GaussianFusion(nn.Module):
         para_conv = self.conv1(para_feat)  # [B, cov_dim, ps_h, ps_w]
         para_flat = para_conv.permute(0, 2, 3, 1).reshape(bs * n_gaussians, self.cov_dim)
 
-        vector = self.mlp_vector(self.gau_dict)  # [730, cov_dim]
-        similarity = vector @ para_flat.t()  # [730, B*n_gaussians]
-        # 对先验字典的打分权重
-        weights = torch.softmax(similarity, dim=0)  # [730, B*n_gaussians]
+        temp = float(self.cov_temperature)
+        if temp <= 0:
+            vector = self.mlp_vector(self.gau_dict)
+            similarity = vector @ para_flat.t()
+            weights = torch.softmax(similarity, dim=0)  # [730, B*n_gaussians]
+        else:
+            vector = F.normalize(self.mlp_vector(self.gau_dict), dim=1)  # [730, cov_dim]
+            feat_n = F.normalize(para_flat, dim=1)
+            similarity = vector @ feat_n.t()  # 余弦 ∈ [-1,1]
+            # 对先验字典的打分权重（带温度，避免权重均匀 → 协方差恒定）
+            weights = torch.softmax(similarity * temp, dim=0)  # [730, B*n_gaussians]
         # 转置并 reshape 为 [B, n_gaussians, 730] 以便后续 CRAM 拼接
         kernel_weights = weights.t().reshape(bs, n_gaussians, -1)
 
-        cov_all = (weights.t() @ self.gau_dict).reshape(bs, n_gaussians, 3)
+        cov_all = (weights.t() @ self.gau_dict).reshape(bs, n_gaussians, 3) * self.cov_scale
         # ==========================================
         # 运动感知自适应偏移 (Motion-Aware Offset)
         # ==========================================
@@ -729,7 +1047,7 @@ class GaussianFusion(nn.Module):
         # ---- Color ----
         color_map = self.conv_color(param_feat)
         color = torch.sigmoid(
-            color_map.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 3) - 2.0
+            color_map.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 3) - self.color_shift
         )
 
         # ---- Initial offset (tanh in [-1, 1]) ----
@@ -744,9 +1062,29 @@ class GaussianFusion(nn.Module):
 
         offset = offset_map.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 2)
 
+        # ---- Per-Gaussian opacity (alpha) ----
+        # sigmoid(logit + bias); zero-init head means logit==0 at step 0.
+        if self.opacity_head:
+            op_map = self.conv_opacity(param_feat)          # [B, 1, ps_h, ps_w]
+            opacity = torch.sigmoid(op_map + self.alpha_bias)
+            opacity = opacity.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 1)
+        else:
+            opacity = torch.ones(bs, n_gaussians, 1,
+                                 device=feat_ps.device, dtype=feat_ps.dtype)
+
+        # Per-Gaussian depth used only for occlusion ordering in the
+        # compositing renderer. None => constant depth (index order).
+        if self.depth_head:
+            dep_map = self.conv_depth(param_feat)           # [B, 1, ps_h, ps_w]
+            depth = dep_map.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 1)
+        else:
+            depth = None
+
         return {
             'color': color,
             'offset': offset,
+            'opacity': opacity,
+            'depth': depth,
             'ps_h': ps_h,
             'ps_w': ps_w,
             'n_gaussians': n_gaussians,
@@ -766,12 +1104,20 @@ class GaussianFusion(nn.Module):
         para_conv = self.conv1(para_feat)  # [B, cov_dim, ps_h, ps_w]
         para_flat = para_conv.permute(0, 2, 3, 1).reshape(bs * n_gaussians, self.cov_dim)
 
-        vector = self.mlp_vector(self.gau_dict)  # [K, cov_dim]
-        similarity = vector @ para_flat.t()      # [K, B*n_gaussians]
-        weights = torch.softmax(similarity, dim=0)  # [K, B*n_gaussians]
+        temp = float(self.cov_temperature)
+        if temp <= 0:
+            # 旧行为（基线）：raw 点积、无温度 → 字典权重近乎均匀 → 协方差坍缩
+            vector = self.mlp_vector(self.gau_dict)
+            similarity = vector @ para_flat.t()
+            weights = torch.softmax(similarity, dim=0)
+        else:
+            vector = F.normalize(self.mlp_vector(self.gau_dict), dim=1)   # [K, cov_dim]
+            feat_n = F.normalize(para_flat, dim=1)                        # [B*N, cov_dim]
+            similarity = vector @ feat_n.t()                              # 余弦 ∈ [-1,1]
+            weights = torch.softmax(similarity * temp, dim=0)             # [K, B*n_gaussians]
 
         kernel_weights = weights.t().reshape(bs, n_gaussians, -1)  # [B, N, K]
-        covariance = (weights.t() @ self.gau_dict).reshape(bs, n_gaussians, 3)  # [B, N, 3]
+        covariance = (weights.t() @ self.gau_dict).reshape(bs, n_gaussians, 3) * self.cov_scale  # [B, N, 3]
         return covariance, kernel_weights
 
     def _cra_resample_covariance(self, cov_0, cov_N, tau):
@@ -794,16 +1140,29 @@ class GaussianFusion(nn.Module):
         cra_input = torch.cat([cov_0, cov_N, tau_expand], dim=-1)  # [B, N, 7]
 
         logits = self.cra_projection(cra_input)                     # [B, N, K]
-        weights = torch.softmax(logits, dim=-1)                     # [B, N, K]
-        cov_tau = weights @ self.gau_dict.to(dtype=weights.dtype)   # [B, N, 3]
+        cra_temp = float(self.cra_temperature)
+        if cra_temp <= 0:
+            weights = torch.softmax(logits, dim=-1)                 # [B, N, K]（旧行为）
+        else:
+            weights = torch.softmax(logits * cra_temp, dim=-1)      # [B, N, K]
+        cov_tau = weights @ self.gau_dict.to(dtype=weights.dtype) * self.cov_scale   # [B, N, 3]
 
         return cov_tau, weights
 
     @torch.amp.custom_fwd(cast_inputs=torch.float32, device_type='cuda')
     def _render_gaussian_params(self, color_all, cov_all, xyz_all, opacity_all,
                                 scale_h, scale_w, H, W, dense_sr_render,
-                                debug_tag='gaussian'):
-        """Rasterize already-positioned Gaussian parameters."""
+                                debug_tag='gaussian', alpha_pow=1.0,
+                                depth_all=None):
+        """Rasterize already-positioned Gaussian parameters.
+
+        `alpha_pow` sharpens the per-Gaussian opacity used as the rasterization
+        weight: w_i <- opacity_i ** alpha_pow. K=1 reproduces the old behaviour
+        (weights are the raw opacities, which used to be a constant 1, so every
+        overlapping Gaussian contributed equally -- the source of the
+        semi-transparent smear at object boundaries). K>1 turns the weighted
+        average into a soft-argmax over the contributors.
+        """
         bs, n_gaussians = color_all.shape[:2]
 
         # Rasterize per batch. A fresh local background avoids caching an
@@ -816,46 +1175,92 @@ class GaussianFusion(nn.Module):
             1,
         )
 
+        # Sharpened rasterization weight. Detached scalar used to keep the
+        # low-coverage test comparable with the old (unsharpened) scale.
+        if alpha_pow != 1.0:
+            op_w_all = opacity_all.clamp_min(1e-4) ** alpha_pow
+        else:
+            op_w_all = opacity_all
+        with torch.no_grad():
+            a_ref = float(op_w_all.mean().clamp_min(1e-6))
+
         pred = []
         for i in range(bs):
             color_i = color_all[i]    # [n_gaussians, 3]
             cov_i = cov_all[i]        # [n_gaussians, 3]
             xyz = xyz_all[i]          # [n_gaussians, 2]
-            opacity = opacity_all[i]  # [n_gaussians, 1]
+            opacity = op_w_all[i]     # [n_gaussians, 1] (already sharpened)
 
-            # Scale covariance. In SR mode, a fixed 0.5px footprint is too small
-            # for the enlarged canvas and can leave periodic uncovered pixels.
-            min_std_w = max(0.5, 0.5 * scale_w) if dense_sr_render else 0.85
-            min_std_h = max(0.5, 0.5 * scale_h) if dense_sr_render else 1.0
+            # Scale covariance. 高斯的标准差下限（输出像素）。
+            # dense 模式下高斯数量是 4 倍、位置更密，但把下限从 0.85/1.0 降到
+            # 0.5/0.5 会让单高斯变小、盖不满像素（实测 coverage_low_frac
+            # 从 0.25% 升到 42%），反而更糊。这里两种模式用同一下限。
+            min_std_w = max(self.min_std_base, 0.5 * scale_w)
+            min_std_h = max(self.min_std_base * 1.18, 0.5 * scale_h)
             L11 = cov_i[:, 0] * scale_w / 2.0 + min_std_w
             L21 = cov_i[:, 1] * scale_h / 2.0
             L22 = cov_i[:, 2] * scale_h / 2.0 + min_std_h
+            if self.shape_scale != 1.0:
+                # Global kernel-shrink knob. Note min_std_base alone cannot
+                # shrink anything: it is floored by 0.5*scale above, so the
+                # 0.5*scale term dominates at scale=1 and sweeping the config
+                # value changes nothing (verified: 0.5/0.35/0.25 are identical).
+                L11 = L11 * self.shape_scale
+                L21 = L21 * self.shape_scale
+                L22 = L22 * self.shape_scale
             weighted_cholesky = torch.stack([L11, L21, L22], dim=1)
 
             # Project and rasterize
             xys, depths, radii, conics, num_tiles_hit = project_gaussians_2d(
                 xyz, weighted_cholesky, H, W, tile_bounds
             )
-            # Rasterize color (numerator)
-            out_rgb = rasterize_gaussians_sum(
-                xys, depths, radii, conics, num_tiles_hit,
-                color_i, opacity, H, W,
-                self.BLOCK_H, self.BLOCK_W,
-                background=background, return_alpha=False
-            )
-            # Rasterize weights (denominator) for normalization
-            ones_color = torch.ones_like(color_i)
-            out_w = rasterize_gaussians_sum(
-                xys, depths, radii, conics, num_tiles_hit,
-                ones_color, opacity, H, W,
-                self.BLOCK_H, self.BLOCK_W,
-                background=background, return_alpha=False
-            )
-            # Normalized output. Motion-shifted Gaussians can leave thin
-            # low-coverage rows; avoid turning those rows into hard black lines.
-            out_img = out_rgb / out_w.clamp(min=1e-6)
-            out_img = out_img.permute(2, 0, 1).unsqueeze(0)  # [1, 3, H, W]
-            coverage = out_w[..., :1].permute(2, 0, 1).unsqueeze(0).clamp(0.0, 1.0)
+            # ---- Occlusion-aware path -------------------------------
+            # Front-to-back alpha compositing. With background=0 the kernel
+            # returns comp = sum(a*T*c) and alpha = 1 - prod(1-a) = sum(a*T),
+            # so comp/alpha is the transmittance-weighted average: the front
+            # Gaussian dominates, the ones behind it fade out. This is what
+            # lets a car Gaussian occlude the road instead of being averaged
+            # with it (the semi-transparent body).
+            if self.alpha_composite:
+                dep_in = depths
+                if depth_all is not None:
+                    dep_in = depth_all[i].reshape(-1, 1).to(depths.dtype)
+                comp, a_comp = rasterize_gaussians(
+                    xys, dep_in, radii, conics, num_tiles_hit,
+                    color_i, opacity, H, W,
+                    self.BLOCK_H, self.BLOCK_W,
+                    background=background, return_alpha=True
+                )
+                if a_comp.dim() == 2:
+                    a_comp = a_comp.unsqueeze(-1)
+                out_w = a_comp
+                out_img = (comp / out_w.clamp(min=1e-6))
+                out_img = out_img.permute(2, 0, 1).unsqueeze(0)   # [1, 3, H, W]
+            else:
+                # Rasterize color (numerator)
+                out_rgb = rasterize_gaussians_sum(
+                    xys, depths, radii, conics, num_tiles_hit,
+                    color_i, opacity, H, W,
+                    self.BLOCK_H, self.BLOCK_W,
+                    background=background, return_alpha=False
+                )
+                # Rasterize weights (denominator) for normalization
+                ones_color = torch.ones_like(color_i)
+                out_w = rasterize_gaussians_sum(
+                    xys, depths, radii, conics, num_tiles_hit,
+                    ones_color, opacity, H, W,
+                    self.BLOCK_H, self.BLOCK_W,
+                    background=background, return_alpha=False
+                )
+                # Normalized output. Motion-shifted Gaussians can leave thin
+                # low-coverage rows; avoid turning those rows into hard black
+                # lines.
+                out_img = out_rgb / out_w.clamp(min=1e-6)
+                out_img = out_img.permute(2, 0, 1).unsqueeze(0)  # [1, 3, H, W]
+            # Coverage is the sharpened weight sum; divide by the mean sharpening
+            # factor so the 0.25 threshold keeps the same meaning as before.
+            coverage = (out_w[..., :1].permute(2, 0, 1).unsqueeze(0)
+                        / a_ref).clamp(0.0, 1.0)
             low_coverage = coverage < 0.25
             if low_coverage.any():
                 pooled_num = F.avg_pool2d(out_img * coverage, kernel_size=5, stride=1, padding=2)
@@ -882,6 +1287,18 @@ class GaussianFusion(nn.Module):
                     'n_gaussians': n_gaussians,
                     'dense_sr_render': float(dense_sr_render),
                 }
+
+        # ---- Opacity binarization regularizer (differentiable) ----
+        # 4a(1-a) peaks at a=0.5 and vanishes at 0/1: penalises "in-between"
+        # Gaussians, which are exactly the ones that make an object look
+        # transparent. Computed on the RAW opacity (not the sharpened weight)
+        # so the gradient reaches the head unattenuated.
+        if self.opacity_head:
+            a = opacity_all.clamp(0.0, 1.0)
+            self._alpha_regs.append((4.0 * a * (1.0 - a)).mean())
+            with torch.no_grad():
+                self._alpha_half = ((a > 0.15) & (a < 0.85)).float().mean().item()
+                self._alpha_mean = a.mean().item()
 
         return torch.cat(pred, dim=0)  # [B, 3, H, W]
 
@@ -968,13 +1385,17 @@ class GaussianFusion(nn.Module):
             color_grid = F.avg_pool2d(color_map, kernel_size=2, stride=2)   # [B, 3, ps_h, ps_w]
             if color_grid.shape[-2:] != (ps_h, ps_w):
                 color_grid = F.interpolate(color_grid, size=(ps_h, ps_w), mode='bilinear', align_corners=False)
-            color_tau = torch.sigmoid(color_grid.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 3) - 2.0)
+            color_tau = torch.sigmoid(color_grid.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 3) - self.color_shift)
         else:
             params_tau = self._predict_color_offset(feat_ps_tau, tau_t)
             ps_h, ps_w = params_tau['ps_h'], params_tau['ps_w']
             color_tau = params_tau['color']
             offset_tau = params_tau['offset']
             n_gaussians = params_tau['n_gaussians']
+
+        if getattr(self, '_color_override', None) is not None:
+            color_tau = self._color_override.to(
+                dtype=color_tau.dtype, device=color_tau.device)
 
         # ---- Multi-scale shared offset head (FILM scheme C) ----
         # Override the single-shot tanh offset with a coarse-to-fine pyramid
@@ -990,6 +1411,14 @@ class GaussianFusion(nn.Module):
             off_ms = self.multiscale_offset_head(
                 feat_ps_tau, tau_ch, fine_modulation=fine_mod)  # [B,2,ps_h,ps_w] px
             offset_tau = off_ms.permute(0, 2, 3, 1).reshape(bs, n_gaussians, 2)
+
+        # Debug hook: swap in an externally supplied displacement field.
+        if getattr(self, '_offset_override', None) is not None:
+            offset_tau = self._offset_override.to(
+                dtype=offset_tau.dtype, device=offset_tau.device)
+        sc = float(getattr(self, '_offset_scale', 1.0))
+        if sc != 1.0:
+            offset_tau = offset_tau * sc
 
         # mu_tau = grid + Delta mu_tau (AOW-adjusted offset)
         # Optional flow-driven displacement (motion compensation): move Gaussian
@@ -1036,12 +1465,27 @@ class GaussianFusion(nn.Module):
         cov_tau, cra_weights = self._cra_resample_covariance(cov_0, cov_N, tau_t)
 
         # ============================================================
-        # Opacity (fixed at 1 for the paper-aligned path)
+        # Opacity: learned per-Gaussian alpha (ghosting fix). Falls back to
+        # 1.0 (paper-aligned behaviour) when the head is disabled.
         # ============================================================
-        opacity = torch.ones(
-            bs, params_tau['n_gaussians'], 1,
-            device=device, dtype=color_tau.dtype,
-        )
+        if self.opacity_head and 'opacity' in params_tau:
+            opacity = params_tau['opacity'].to(dtype=color_tau.dtype)
+        else:
+            opacity = torch.ones(
+                bs, params_tau['n_gaussians'], 1,
+                device=device, dtype=color_tau.dtype,
+            )
+        # Debug/ablation hook: optimise alpha as a free per-Gaussian variable to
+        # test the mechanism independently of the conv head's ability to learn.
+        if getattr(self, '_alpha_override', None) is not None:
+            opacity = self._alpha_override.to(dtype=color_tau.dtype)
+
+        if self.depth_head and 'depth' in params_tau and params_tau['depth'] is not None:
+            depth_tau = params_tau['depth'].to(dtype=color_tau.dtype)
+            with torch.no_grad():
+                self._depth_mean = depth_tau.mean().item()
+        else:
+            depth_tau = None
 
         # ============================================================
         # Debug / monitoring stats
@@ -1050,6 +1494,18 @@ class GaussianFusion(nn.Module):
             self._temporal_stats['tau_mean'] = tau_t.mean().item()
             self._temporal_stats['offset_abs_mean'] = offset_tau.abs().mean().item()
             self._temporal_stats['offset_abs_max'] = offset_tau.abs().max().item()
+            if flow_01 is not None:
+                with torch.no_grad():
+                    try:
+                        fl = self._flow_to_gaussian_grid(
+                            flow_01 * tau_t.view(-1, 1, 1, 1).to(flow_01.dtype),
+                            ps_h, ps_w)
+                        # offset is in ps-grid cells (1 cell = 2 full-res px when
+                        # the unshuffle factor is 2); report both raw and /2.
+                        self._temporal_stats['offset_needed_raw'] = fl.abs().mean().item()
+                        self._temporal_stats['offset_needed_half'] = (fl.abs().mean().item() / 2.0)
+                    except Exception:
+                        pass
             if hasattr(self, 'current_w_map') and self.current_w_map is not None:
                 self._temporal_stats['aow_mean'] = self.current_w_map.mean().item()
                 self._temporal_stats['aow_max'] = self.current_w_map.max().item()
@@ -1059,12 +1515,139 @@ class GaussianFusion(nn.Module):
             self._temporal_stats['cra_entropy'] = (
                 -cra_weights * torch.log(cra_weights.clamp_min(1e-8))
             ).sum(dim=-1).mean().item()
+            if self.opacity_head:
+                self._temporal_stats['alpha_mean'] = opacity.mean().item()
+                self._temporal_stats['alpha_min'] = opacity.min().item()
+                self._temporal_stats['alpha_max'] = opacity.max().item()
 
         return self._render_gaussian_params(
             color_tau, cov_tau, xyz_tau, opacity,
             scale_h, scale_w, H, W,
             dense_tau or dense_0 or dense_N, debug_tag='motion',
+            alpha_pow=self.alpha_pow, depth_all=depth_tau,
         )
+
+    def arm_warp_pair(self):
+        """Ask the next forward to cache the two FUSED endpoint candidates.
+
+        Returns (c0, c1), both [B,1,H,W] luma, where
+            c0 = max(Y(warp(V0)), warp(I0))   and   c1 = max(Y(warp(VN)), warp(IN))
+        i.e. exactly the target's own fusion rule applied to each endpoint warp.
+        Caching the plain visible warps instead (the first version) put the
+        selection loss in direct conflict with the fusion objective: it pulled
+        the output towards the visible-only warp and cost 4.65 dB of ->tgt.
+        """
+        self._warp_pair = None
+        self._warp_pair_armed = True
+
+    def get_warp_pair(self):
+        return self._warp_pair
+
+    def get_mask_map(self):
+        return self._mask_map
+
+    def clear_mask_map(self):
+        self._mask_map = None
+
+    def get_alpha_router(self):
+        """(alpha, c0, c1) of the last forward, for the router supervision."""
+        return self._ar_cache
+
+    def clear_alpha_router(self):
+        self._ar_cache = None
+
+    @staticmethod
+    def _luma(x):
+        """BT.601 luma, [B,3,H,W] -> [B,1,H,W] (same rule as kornia)."""
+        return 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+
+    def compute_flow_res_sup(self, f_mid_0, f_mid_1, vis_gt):
+        """Privileged supervision of the residual flow (training only).
+
+        The residual head is supposed to correct the linear-motion assumption,
+        but photometric self-supervision left it stuck at |res| ~ 0.8 px while
+        the required correction is up to 6 px. The reason it never learned:
+        the only gradient path was through a warp compared to a target that the
+        fused average already matches well, so "don't move" was a local optimum.
+
+        At training time the intermediate frame is known, so SpyNet can be run
+        A -> middle and N -> middle directly. Those flows are ~30% more accurate
+        than the half-flow (measured: 0.1133 vs 0.1628 motion RMSE), which makes
+        the *target* for the residual exact and analytically available:
+
+            flow_warp(A, -(t*flow_01 + res_0))  should equal  flow_warp(A, -F_Amid)
+            =>  res_0 = F_Amid - t*flow_01
+            =>  res_N = F_Nmid - (1-t)*flow_10
+
+        Reliability is taken from the oracle warp's own photometric error, so
+        pixels where even the privileged flow is wrong carry no weight.
+        """
+        if self._flow_cache is None or not self.residual_flow:
+            return None
+        flow_01, flow_10, flow_res, vis_0, vis_N, tau = self._flow_cache
+        if flow_res is None:
+            return None
+        B = vis_0.shape[0]
+        t = tau.to(vis_0.dtype).reshape(-1, 1, 1, 1)
+        if t.numel() == 1:
+            t = t.expand(B, 1, 1, 1)
+
+        res_0 = flow_res[:, 0:2].to(vis_0.dtype)
+        res_N = flow_res[:, 2:4].to(vis_N.dtype)
+        if res_0.shape[-2:] != flow_01.shape[-2:]:
+            res_0 = F.interpolate(res_0, size=flow_01.shape[-2:],
+                                  mode='bilinear', align_corners=False)
+            res_N = F.interpolate(res_N, size=flow_10.shape[-2:],
+                                  mode='bilinear', align_corners=False)
+
+        tgt_0 = f_mid_0.to(vis_0.dtype) - t * flow_01
+        tgt_N = f_mid_1.to(vis_N.dtype) - (1.0 - t) * flow_10
+
+        with torch.no_grad():
+            w_a = flow_warp(vis_0, -f_mid_0.to(vis_0.dtype))
+            w_n = flow_warp(vis_N, -f_mid_1.to(vis_N.dtype))
+            e_a = (w_a - vis_gt).abs().mean(dim=1, keepdim=True)
+            e_n = (w_n - vis_gt).abs().mean(dim=1, keepdim=True)
+            g_a = torch.exp(-e_a / 0.05)
+            g_n = torch.exp(-e_n / 0.05)
+            mag_a = tgt_0.norm(dim=1, keepdim=True) / 6.0
+            mag_n = tgt_N.norm(dim=1, keepdim=True) / 6.0
+            w_a = g_a * (1.0 + 2.0 * mag_a.clamp(0.0, 1.0))
+            w_n = g_n * (1.0 + 2.0 * mag_n.clamp(0.0, 1.0))
+
+        d_a = (res_0 - tgt_0).abs().mean(dim=1, keepdim=True) / 6.0
+        d_n = (res_N - tgt_N).abs().mean(dim=1, keepdim=True) / 6.0
+        num = (d_a * w_a).sum() + (d_n * w_n).sum()
+        den = w_a.sum() + w_n.sum()
+        self._flow_res_stats = {
+            'res_mag': float(res_0.abs().mean() + res_N.abs().mean()),
+            'tgt_mag': float(tgt_0.abs().mean() + tgt_N.abs().mean()),
+        }
+        return num / den.clamp(min=1e-6)
+
+    def get_flow_res_stats(self):
+        return getattr(self, '_flow_res_stats', {})
+
+    @staticmethod
+    def _maxy_fuse(v, i):
+        """max-Y fusion, chroma from the visible branch.
+
+        Mirrors experiments/diag/probe_compare.py:ftgt (kornia BT.601) without
+        pulling kornia into the model: the target the network is trained
+        against is built with exactly this rule, so the warp-and-fuse base is
+        bit-identical to the target construction in static regions.
+        """
+        def _rgb2ycc(x):
+            r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+            y = 0.299 * r + 0.587 * g + 0.114 * b
+            return y, (b - y) * 0.565, (r - y) * 0.713
+
+        vy, vcb, vcr = _rgb2ycc(v)
+        iy, _, _ = _rgb2ycc(i)
+        y = torch.max(vy, iy)
+        return torch.cat([y + 1.403 * vcr,
+                          y - 0.344 * vcb - 0.714 * vcr,
+                          y + 1.773 * vcb], dim=1).clamp(0.0, 1.0)
 
     def forward(self, vis_0, ir_0, vis_N, ir_N, scale, tau):
         """
@@ -1081,6 +1664,12 @@ class GaussianFusion(nn.Module):
         Returns:
             Fused HR image at time τ [B, 3, H*s_h, W*s_w].
         """
+        # Fresh opacity regularizer accumulator for this forward pass.
+        self._alpha_regs = []
+        self._ir_mid = None
+        self._ir_mask = None
+        self._vis_mid = None
+
         # Handle scale format
         if isinstance(scale, torch.Tensor):
             if scale.dim() == 2:
@@ -1101,9 +1690,58 @@ class GaussianFusion(nn.Module):
         lr_h, lr_w = vis_0.shape[2], vis_0.shape[3]
 
         # --- Step 1: Optical flow estimation (on visible frames) ---
-        with torch.no_grad() if not self.spynet.training else torch.enable_grad():
-            flow_01 = self.spynet(vis_0, vis_N)  # frame 0 → frame N
-            flow_10 = self.spynet(vis_N, vis_0)  # frame N → frame 0
+        self._ifnet_cands = None
+        # One flow field for both modalities is wrong when the visible pair and
+        # the infrared pair disagree about what moved, and they do: smoke drifts
+        # in the visible band while the heat source behind it stays put, and a
+        # defocused visible pair produces a large spurious displacement that the
+        # infrared does not have. Scoring the infrared anchors' own midpoint:
+        # warping with the visible flow gives 20.48 dB, worse than not warping at
+        # all (23.07), while the infrared's own flow gives 25.85.
+        ir_flow_01 = ir_flow_10 = None
+        if self.rife is not None:
+            if self.vis_mid_from_rife:
+                flow_01, flow_10, self._vis_mid = self.rife(
+                    vis_0, vis_N, tau, return_image=True)
+            else:
+                flow_01, flow_10 = self.rife(vis_0, vis_N, tau)
+            self._temporal_stats['rife_flow_abs'] = flow_01.abs().mean().item()
+            if self.flow_per_modality:
+                _need_mask = self.ir_mid_mask_blend > 0
+                _ir_out = self.rife(ir_0, ir_N, tau, return_mask=_need_mask)
+                if _need_mask:
+                    ir_flow_01, ir_flow_10, self._ir_mask = _ir_out
+                else:
+                    ir_flow_01, ir_flow_10 = _ir_out
+                self._temporal_stats['ir_flow_abs'] = ir_flow_01.abs().mean().item()
+        elif self.use_ifnet:
+            _f, _m = self.ifnet(vis_0, vis_N)
+            _tt = tau.reshape(-1).to(vis_0.dtype)
+            if _tt.numel() == 1:
+                _tt = _tt.expand(vis_0.shape[0])
+            _tt = _tt.view(-1, 1, 1, 1)
+            # Everything downstream assumes displacement = tau * flow, so divide
+            # the tau-time displacement back out. -t*flow_01 then reproduces
+            # _f[:, 0:2] exactly, and the renderer/aux heads keep their contract.
+            flow_01 = -_f[:, 0:2] / _tt.clamp(min=1e-3)
+            flow_10 = -_f[:, 2:4] / (1.0 - _tt).clamp(min=1e-3)
+            self._ifnet_mask = _m
+            self._temporal_stats['ifnet_flow_abs'] = _f.abs().mean().item()
+        else:
+            with torch.no_grad() if not self.spynet.training else torch.enable_grad():
+                flow_01 = self.spynet(vis_0, vis_N)  # frame 0 → frame N
+                flow_10 = self.spynet(vis_N, vis_0)  # frame N → frame 0
+
+        # --- Step 1b: externally supplied flow (pretrained RIFE, cached) ---
+        # RIFE-4.9's exported weights are the only motion model in this project
+        # that was not trained from scratch on 30 clips. Its two output grids are
+        # already pixel displacements, so they enter at the same place SpyNet's
+        # flow does and everything downstream (residual head, renderer, aux) is
+        # unchanged. Set model.flow_override = (flow_01, flow_10) to activate.
+        _ov = getattr(self, 'flow_override', None)
+        if _ov is not None:
+            flow_01, flow_10 = _ov
+            self._temporal_stats['flow_override'] = 1.0
 
         # --- Step 2: Encode both modalities at both time steps ---
         feat_vis_0, feat_ir_0 = self.encode(vis_0, ir_0)
@@ -1141,6 +1779,14 @@ class GaussianFusion(nn.Module):
                 B, 1, feat_fused_0.shape[2], feat_fused_0.shape[3])
             flow_res = self.flow_residual_head(
                 feat_fused_0, feat_fused_N, flow_01, flow_10, tau_map)
+
+            # Hand the tensors to compute_flow_selfsup(); disarm immediately so
+            # an optional second (tau2) render cannot overwrite the cache and
+            # leave a stale graph alive across steps.
+            if self._flow_cache_armed:
+                self._flow_cache_armed = False
+                self._flow_cache = (flow_01, flow_10, flow_res,
+                                    vis_0, vis_N, tau)
 
         # --- Step 5: AOW (Motion-Aware Adaptive Offset Window) ---
         # SIREN scores endpoint fused features, yielding a per-pixel window size
@@ -1185,6 +1831,28 @@ class GaussianFusion(nn.Module):
             flow_res=flow_res
         )
 
+        # ---- Warped-pixel injection ----
+        # The CGM reconstructs the intermediate frame from warped *features*;
+        # warping the *pixels* is measurably better geometrically, so offer both
+        # and let the network decide how much of the pixel-space geometry to use.
+        if self.warp_inject:
+            t = tau.to(vis_0.dtype).reshape(-1, 1, 1, 1)
+            if t.numel() == 1:
+                t = t.expand(vis_0.shape[0], 1, 1, 1)
+            _f01 = flow_01 if ir_flow_01 is None else ir_flow_01
+            _f10 = flow_10 if ir_flow_10 is None else ir_flow_10
+            wv = 0.5 * (flow_warp(vis_0, -t * flow_01)
+                        + flow_warp(vis_N, -(1.0 - t) * flow_10))
+            wi = 0.5 * (flow_warp(ir_0, -t * _f01)
+                        + flow_warp(ir_N, -(1.0 - t) * _f10))
+            inj = self.warp_inject_conv(torch.cat([wv, wi], dim=1))
+            if inj.shape[-2:] != feat_fused_tau.shape[-2:]:
+                inj = F.interpolate(inj, size=feat_fused_tau.shape[-2:],
+                                    mode='bilinear', align_corners=False)
+            feat_fused_tau = feat_fused_tau + inj
+            with torch.no_grad():
+                self._warp_inject_abs = inj.abs().mean().item()
+
         self._temporal_reg_loss = None
         self._temporal_stats = {}
         cgm_stats = dict(getattr(self.temporal_attn, '_debug_stats', {}))
@@ -1226,9 +1894,315 @@ class GaussianFusion(nn.Module):
                 scale_h, scale_w, lr_h, lr_w, tau=tau,
                 feat_fused_tau=feat_fused_tau, flow_res=flow_res
             )
+            self._gauss_raw = output
         else:
             # Backward-compatible path: render directly from the CGM feature.
             output = self._render_gaussians(feat_fused_tau, scale_h, scale_w, lr_h, lr_w, tau=tau)
+        # ---- Warp-and-fuse base + learned residual ----
+        # out = warpT + res_head([render, warpT, Wv, Wi]); res_head's last conv
+        # is zero-initialised, so step 0 is exactly the measured-best baseline
+        # warpT and training can only move away from it by improving the loss.
+        if self.warp_residual:
+            t = tau.to(output.dtype).reshape(-1, 1, 1, 1)
+            if t.numel() == 1:
+                t = t.expand(output.shape[0], 1, 1, 1)
+            if flow_res is not None:
+                # Apply the corrected displacement to the base warp as well.
+                # Up to now the residual only reached the attention branch, so
+                # the pixels actually shown never saw the correction. With the
+                # privileged supervision in compute_flow_res_sup() the head now
+                # has an exact target, so this is where it pays off.
+                tt = t.to(vis_0.dtype)
+                r0 = flow_res[:, 0:2].to(vis_0.dtype)
+                rn = flow_res[:, 2:4].to(vis_N.dtype)
+                d0 = -(tt * flow_01 + r0)
+                dn = -((1.0 - tt) * flow_10 + rn)
+            else:
+                d0 = -t * flow_01
+                dn = -(1.0 - t) * flow_10
+            w0 = flow_warp(vis_0, d0)
+            wn = flow_warp(vis_N, dn)
+            # flow_res is the residual head's correction, learned in the visible
+            # feature space; it is not applied to the infrared, which carries its
+            # own displacement instead.
+            if ir_flow_01 is not None:
+                ir_d0 = -t * ir_flow_01
+                ir_dn = -(1.0 - t) * ir_flow_10
+            else:
+                ir_d0, ir_dn = d0, dn
+            i0 = flow_warp(ir_0, ir_d0)
+            inn = flow_warp(ir_N, ir_dn)
+            if w0.shape[-2:] != output.shape[-2:]:
+                w0 = F.interpolate(w0, size=output.shape[-2:],
+                                   mode='bilinear', align_corners=False)
+                wn = F.interpolate(wn, size=output.shape[-2:],
+                                   mode='bilinear', align_corners=False)
+                i0 = F.interpolate(i0, size=output.shape[-2:],
+                                   mode='bilinear', align_corners=False)
+                inn = F.interpolate(inn, size=output.shape[-2:],
+                                    mode='bilinear', align_corners=False)
+            # The infrared anchors warped to tau with the infrared's own flow.
+            # Under the regression route the decoder otherwise supplies an
+            # infrared channel that never saw a displacement at all, which is
+            # why it scores below a plain average of the two anchors.
+            if self.ir_mid_mask_blend > 0 and self._ir_mask is not None:
+                # RIFE's mask says which anchor explains each pixel; the plain
+                # average says 50/50 everywhere, which is exactly a double
+                # exposure wherever one of the two warps is occluded.
+                _w = self._ir_mask
+                if _w.shape[-2:] != i0.shape[-2:]:
+                    _w = F.interpolate(_w, size=i0.shape[-2:],
+                                       mode='bilinear', align_corners=False)
+                _c = self.ir_mid_mask_blend
+                _w = ((1.0 - _c) * 0.5 + _c * _w).clamp(0.0, 1.0)
+                self._ir_mid = _w * i0 + (1.0 - _w) * inn
+            else:
+                self._ir_mid = 0.5 * (i0 + inn)
+            if self.ifnet_out:
+                # Kept for the mask-selected output below: fuse each endpoint
+                # with the target's own max-Y rule first, then let the learned
+                # mask choose a surface. Averaging first and masking afterwards
+                # would just move the ghost, not remove it.
+                self._ifnet_cands = (w0, wn, i0, inn)
+            # the two individual warps are handed to the residual head (not just
+            # their average) so it can detect occlusion: where one direction is
+            # invalid the average is a double exposure and the residual has to
+            # undo it, which needs to know which side is trustworthy.
+            if self.mask_router:
+                # Same two candidates the alpha-router sees, plus each warp's
+                # own luma: the head has to tell WHICH SURFACE owns the pixel,
+                # and that is visible as a coherent region, not as a response.
+                yv0 = torch.max(self._luma(w0), i0[:, 0:1])
+                yvN = torch.max(self._luma(wn), inn[:, 0:1])
+                dg = yvN - yv0
+                with torch.no_grad():
+                    mag = (flow_01.norm(dim=1, keepdim=True).to(yv0.dtype)
+                           + flow_10.norm(dim=1, keepdim=True).to(yv0.dtype))
+                    if mag.shape[-2:] != yv0.shape[-2:]:
+                        mag = F.interpolate(mag, size=yv0.shape[-2:],
+                                            mode='bilinear', align_corners=False)
+                    mag = (mag / (mag.amax(dim=(2, 3), keepdim=True)
+                                  + 1e-6)).clamp(0.0, 1.0)
+                # Decided at HALF resolution. The layer assignment is a region
+                # property ("this block is the car"), so half res costs nothing
+                # in accuracy and 4x less activation; the full-res version
+                # OOMed at step 245 with 10.15/10.57 GiB allocated.
+                inp = torch.cat([yv0, yvN, dg, dg.abs(), self._luma(output),
+                                 mag, self._luma(w0), self._luma(wn)], dim=1)
+                hh = max(inp.shape[-2] // 2, 1)
+                ww = max(inp.shape[-1] // 2, 1)
+                inp_h = F.interpolate(inp, size=(hh, ww), mode='bilinear',
+                                      align_corners=False)
+                h = self.mask_head(inp_h)
+                h = F.interpolate(h, size=inp.shape[-2:], mode='bilinear',
+                                  align_corners=False)
+                # Full-res decision: the trunk feature supplies context, the
+                # raw candidates supply the 1-2 px evidence it was blind to.
+                m = torch.sigmoid(self.mask_refine(
+                    torch.cat([h, yv0, yvN, dg], dim=1)))
+                wv = m * w0 + (1.0 - m) * wn
+                wi = m * i0 + (1.0 - m) * inn
+                base = self._maxy_fuse(wv, wi)
+                self._mask_map = m
+                self._temporal_stats['mask_mean'] = m.mean().item()
+                self._temporal_stats['mask_std'] = m.std().item()
+                self._temporal_stats['mask_ext'] = (
+                    (m < 0.1) | (m > 0.9)).to(m.dtype).mean().item()
+            elif self.alpha_router:
+                # Per-endpoint fused luminance: exactly the candidates the
+                # target's own rule would produce from each anchor.
+                yv0 = torch.max(self._luma(w0), i0[:, 0:1])
+                yvN = torch.max(self._luma(wn), inn[:, 0:1])
+                dg = yvN - yv0
+                with torch.no_grad():
+                    mag = (flow_01.norm(dim=1, keepdim=True).to(yv0.dtype)
+                           + flow_10.norm(dim=1, keepdim=True).to(yv0.dtype))
+                    if mag.shape[-2:] != yv0.shape[-2:]:
+                        mag = F.interpolate(mag, size=yv0.shape[-2:],
+                                            mode='bilinear', align_corners=False)
+                    mag = (mag / (mag.amax(dim=(2, 3), keepdim=True)
+                                  + 1e-6)).clamp(0.0, 1.0)
+                alpha = torch.sigmoid(self.ar_head(torch.cat(
+                    [yv0, yvN, dg, dg.abs(), self._luma(output), mag], dim=1)))
+                wv = alpha * w0 + (1.0 - alpha) * wn
+                wi = alpha * i0 + (1.0 - alpha) * inn
+                base = self._maxy_fuse(wv, wi)
+                self._ar_cache = (alpha, yv0, yvN)
+                self._temporal_stats['ar_alpha_mean'] = alpha.mean().item()
+                self._temporal_stats['ar_alpha_std'] = alpha.std().item()
+                self._temporal_stats['ar_dg_mean'] = dg.abs().mean().item()
+            else:
+                wv = 0.5 * (w0 + wn)
+                wi = 0.5 * (i0 + inn)
+                base = self._maxy_fuse(wv, wi)
+            self._warp_base = base
+            if self._warp_pair_armed:
+                # Y-space fused candidates: each endpoint warp passed through
+                # the target's own max-Y rule. The selection loss then asks
+                # "which endpoint, after fusion, is the right frame?" -- it
+                # can no longer trade the infrared channel away to win.
+                self._warp_pair = (
+                    torch.max(self._luma(w0), i0[:, 0:1]),
+                    torch.max(self._luma(wn), inn[:, 0:1]),
+                )
+                self._warp_pair_armed = False
+            res = self.res_head(torch.cat([output, base, w0, wn, i0, inn], dim=1))
+            # Which branch the residual is anchored on decides what the output
+            # *is*. Anchoring on `base` (the warp mean) makes the Gaussian render
+            # a mere input channel and it is never supervised to produce an
+            # image; anchoring on the render makes it the generator and the head
+            # only a colour/detail corrector.
+            _anchor = output if getattr(self, 'res_anchor_gauss', False) else base
+            output = (_anchor + res).clamp(0.0, 1.0)
+            self._temporal_stats['res_abs_mean'] = res.abs().mean().item()
+            self._temporal_stats['res_frac'] = (res.abs().mean()
+                                                / base.abs().mean().clamp(min=1e-6)).item()
+
+        # ---- Flow-warp residual gate ----
+        if self.warp_blend:
+            t = tau.to(output.dtype).reshape(-1, 1, 1, 1)
+            if t.numel() == 1:
+                t = t.expand(output.shape[0], 1, 1, 1)
+            warp_0 = flow_warp(vis_0, -t * flow_01)
+            warp_N = flow_warp(vis_N, -(1.0 - t) * flow_10)
+            warp_ref = 0.5 * (warp_0 + warp_N)
+            if warp_ref.shape[-2:] != output.shape[-2:]:
+                warp_ref = F.interpolate(warp_ref, size=output.shape[-2:],
+                                         mode='bilinear', align_corners=False)
+            if self.warp_gate_mode == 'motion':
+                mag = torch.max(flow_01.norm(dim=1, keepdim=True),
+                                flow_10.norm(dim=1, keepdim=True))
+                if mag.shape[-2:] != output.shape[-2:]:
+                    mag = F.interpolate(mag, size=output.shape[-2:],
+                                        mode='bilinear', align_corners=False)
+                gate = (mag / self.warp_motion_ref).clamp(0.0, self.warp_gate_max)
+            else:
+                gate = torch.sigmoid(self.warp_gate(torch.cat([output, warp_ref], dim=1)))
+            output = (1.0 - gate) * output + gate * warp_ref
+            self._temporal_stats['warp_gate_mean'] = gate.mean().item()
+            self._warp_gate = gate
+
+        # ---- IFNet output: pick a surface, do not average two ----
+        # RIFE's rule at the end of its IFNet: merged = warped0 * mask +
+        # warped1 * (1 - mask), with the mask learned, not fixed at 0.5.
+        if self.ifnet_out and self._ifnet_cands is not None:
+            w0_, wn_, i0_, inn_ = self._ifnet_cands
+            m_ = self._ifnet_mask.to(w0_.dtype)
+            if m_.shape[-2:] != w0_.shape[-2:]:
+                m_ = F.interpolate(m_, size=w0_.shape[-2:], mode='bilinear',
+                                   align_corners=False)
+            t0_ = self._maxy_fuse(w0_, i0_)
+            tn_ = self._maxy_fuse(wn_, inn_)
+            sel = m_ * t0_ + (1.0 - m_) * tn_
+            if sel.shape[-2:] != output.shape[-2:]:
+                sel = F.interpolate(sel, size=output.shape[-2:],
+                                    mode='bilinear', align_corners=False)
+            # output*0.0 keeps the Gaussian branch inside the autograd graph:
+            # it contributes nothing to the picture, but DDP still requires
+            # every parameter to take part in the reduction.
+            output = (sel + output * 0.0).clamp(0.0, 1.0)
+            self._temporal_stats['ifnet_out'] = 1.0
+            self._temporal_stats['ifnet_mask_mean'] = m_.mean().item()
+            self._temporal_stats['ifnet_mask_std'] = m_.std().item()
+            self._temporal_stats['ifnet_mask_ext'] = (
+                (m_ < 0.1) | (m_ > 0.9)).to(m_.dtype).mean().item()
+
+        # ---- Regression output: do not average the two anchors ----
+        # Everything above returns ``base + res``, and ``base`` is a weighted mean
+        # of the two warped anchors. A weighted mean of two displaced copies *is*
+        # a translucent blend wherever they disagree, so this path cannot remove
+        # the ghost however the weights are learned. Measured: zeroing the
+        # residual head gains +0.68 dB / -0.037 LPIPS, sweeping the Gaussian
+        # kernel area by 16x changes the frame by less than 1%, and
+        # corr(res, T-base) is only ~0.2.
+        # RIFE does not average either: it regresses the middle frame. The two
+        # aux decoders are this model's regression path, supervised directly
+        # against the real middle frames, so route the output through them.
+        if os.environ.get('OVERFIT_REGRESS_OUT', '0') == '1':
+            _av = (self._vis_mid if self._vis_mid is not None
+                   else self._aux_outputs.get('vis_tau'))
+            _ai = self._aux_outputs.get('ir_tau')
+            if _av is not None and _ai is not None:
+                _ai_u = _ai.clamp(0.0, 1.0)
+                if self.ir_mid_warp_blend > 0 and self._ir_mid is not None:
+                    _m = self._ir_mid.clamp(0.0, 1.0)
+                    if _m.shape[-2:] != _ai_u.shape[-2:]:
+                        _m = F.interpolate(_m, size=_ai_u.shape[-2:],
+                                           mode='bilinear', align_corners=False)
+                    _ai_u = ((1.0 - self.ir_mid_warp_blend) * _ai_u
+                             + self.ir_mid_warp_blend * _m)
+                if _av.shape[-2:] != _ai_u.shape[-2:]:
+                    _av = F.interpolate(_av, size=_ai_u.shape[-2:],
+                                        mode='bilinear', align_corners=False)
+                output = (self._maxy_fuse(_av.clamp(0.0, 1.0), _ai_u)
+                          # keep the rendered branch inside the graph with zero
+                          # weight: it no longer produces the output, but DDP with
+                          # static_graph=True demands every parameter take part in
+                          # the reduction. Its gradient is exactly zero from here,
+                          # i.e. the Gaussian head is frozen while the regression
+                          # path is being established.
+                          + output * 0.0)
+                self._temporal_stats['regress_out'] = 1.0
+
+        # ---- Layer-assignment refine (inference-time, no training needed) ----
+        # Ten rounds of learned routers collapsed to 0.5 because the cues do not
+        # identify the correct layer when judged against the target. Judged
+        # against the CURRENT OUTPUT they do: the render already knows where the
+        # moving object is, so |warp - output| separates foreground from
+        # background. Box-smooth that comparison at 5 px -- the scale at which
+        # the oracle layer map itself is coherent (74%) -- and keep the better
+        # warp. Measured on the 5 large-motion clips:
+        #     model   42.1% ghost / 0.733 sharp_mot / 19.312 dB
+        #     mu=0.2  39.7% / 0.748 / 19.071   (xmodal cue)
+        #     mu=0.0  37.9% / 0.733 / 18.706   (render cue, 17 px)
+        mu = getattr(self, 'refine_mu', 0.0)
+        if mu > 0:
+            tr = tau.to(output.dtype).reshape(-1, 1, 1, 1)
+            if tr.numel() == 1:
+                tr = tr.expand(output.shape[0], 1, 1, 1)
+            w0 = flow_warp(vis_0, -tr * flow_01)
+            wN = flow_warp(vis_N, -(1.0 - tr) * flow_10)
+            _f01 = flow_01 if ir_flow_01 is None else ir_flow_01
+            _f10 = flow_10 if ir_flow_10 is None else ir_flow_10
+            i0w = flow_warp(ir_0, -tr * _f01)
+            iNw = flow_warp(ir_N, -(1.0 - tr) * _f10)
+            if w0.shape[-2:] != output.shape[-2:]:
+                sz = output.shape[-2:]
+                w0 = F.interpolate(w0, size=sz, mode='bilinear', align_corners=False)
+                wN = F.interpolate(wN, size=sz, mode='bilinear', align_corners=False)
+                i0w = F.interpolate(i0w, size=sz, mode='bilinear', align_corners=False)
+                iNw = F.interpolate(iNw, size=sz, mode='bilinear', align_corners=False)
+            c0 = self._maxy_fuse(w0, i0w)
+            c1 = self._maxy_fuse(wN, iNw)
+            if getattr(self, 'refine_cue', 'xmodal') == 'xmodal':
+                s = (torch.abs(self._luma(wN) - self._luma(iNw))
+                     - torch.abs(self._luma(w0) - self._luma(i0w)))
+                sc = 5
+            else:
+                s = ((c1 - output).abs().mean(1, keepdim=True)
+                     - (c0 - output).abs().mean(1, keepdim=True))
+                sc = 17
+            k = torch.ones(1, 1, sc, sc, device=s.device, dtype=s.dtype)
+            s = F.conv2d(F.pad(s, (sc // 2,) * 4, mode='reflect'), k)
+            pick = torch.where(s >= 0, c0, c1)
+            # Gate the swap on double-exposure evidence: in static regions the
+            # warps are upsampled and softer than the render, so replacing the
+            # output there only costs sharp_sta (0.965 -> 0.899) for nothing.
+            # Normalise by an in-batch high quantile so there is no magic
+            # threshold to tune per clip.
+            mo = (vis_0 - vis_N).abs().mean(1, keepdim=True)
+            if mo.shape[-2:] != output.shape[-2:]:
+                mo = F.interpolate(mo, size=output.shape[-2:],
+                                   mode='bilinear', align_corners=False)
+            mo = F.conv2d(F.pad(mo, (4,) * 4, mode='reflect'),
+                          torch.ones(1, 1, 9, 9, device=mo.device, dtype=mo.dtype))
+            q = torch.quantile(mo.flatten(), 0.90).clamp(min=1e-6)
+            gate = (mo / (getattr(self, 'refine_gate_ref', 1.5) * q)).clamp(0.0, 1.0)
+            w = gate * mu
+            output = (1.0 - w) * output + w * pick
+            self._temporal_stats['refine_gate_mean'] = gate.mean().item()
+            self._temporal_stats['refine_pick_frac'] = (s >= 0).float().mean().item()
+
         if hasattr(self, '_debug_stats'):
             self._debug_stats.update(self._temporal_stats)
 
@@ -1237,6 +2211,119 @@ class GaussianFusion(nn.Module):
     def get_temporal_regularization(self):
         """Return the latest differentiable temporal anti-collapse loss."""
         return self._temporal_reg_loss
+
+    def get_cov_regularization(self):
+        """Opacity binarization + coverage-floor regularizer (ghosting fix).
+
+        The renderer normalizes by the weight sum, so rendering is a weighted
+        average of every Gaussian covering a pixel. Averaging a road Gaussian
+        and a car Gaussian yields a half-transparent car edge, and no
+        photometric loss can distinguish that from a correct opaque edge unless
+        the per-Gaussian alpha is driven to the boundary.
+
+        Returns a scalar tensor:
+            4a(1-a)            penalise in-between alphas (push towards 0/1)
+            + 0.1*relu(0.6-ā)  safety floor: stop alpha collapsing to 0, which
+                               would make every pixel "low coverage" and route
+                               the whole image through the 5x5 blur fill.
+        """
+        if not self.opacity_head or not getattr(self, '_alpha_regs', None):
+            return None
+        half_pen = torch.stack(self._alpha_regs).mean()
+        a_mean = self._alpha_mean if self._alpha_mean is not None else 1.0
+        floor_pen = torch.relu(torch.as_tensor(
+            0.6 - a_mean, device=half_pen.device, dtype=half_pen.dtype))
+        return half_pen + 0.1 * floor_pen
+
+    def arm_flow_selfsup(self):
+        """Ask the next forward() to cache what compute_flow_selfsup() needs."""
+        self._flow_cache_armed = bool(self.residual_flow)
+
+    def compute_flow_selfsup(self, vis_gt):
+        """Self-supervised correction loss for the residual flow head.
+
+        The pipeline moves content with a constant-velocity assumption: the
+        displacement from the intermediate time back to endpoint 0 is just
+        tau * flow_01. Measured on five large-motion clips (frame gap 8):
+
+            warp(V0, -0.5*F01)            |err| 0.1628
+            warp(V0, -1.0*F(0 -> GT))     |err| 0.1133
+
+        so ~0.05 of error is purely the linear-motion assumption, and the
+        frozen flow net can never fix it. ResidualFlowHead predicts exactly
+        that deviation but had no supervision: the photometric loss does not
+        tell the head which way to move content, and being zero-initialised it
+        was a no-op, so it never moved at all. This closes the loop:
+
+            pred_0 = warp(V0, -(tau*F01 + res_0))
+            pred_N = warp(VN, -((1-tau)*F10 + res_N))
+            L = sum(w * (|pred_0 - gt| + |pred_N - gt|)) / (sum(w0) + sum(wN))
+
+        w = (1 + gain * min(|F|/ref, 1)) * in_bounds: static background, where
+        the warp is already right and the term is mostly noise, nearly drops
+        out; pixels whose source falls outside the frame are masked.
+
+        Returns None when the head is disabled or nothing was cached.
+        """
+        cache = getattr(self, '_flow_cache', None)
+        self._flow_cache = None
+        if cache is None or not self.residual_flow:
+            return None
+
+        flow_01, flow_10, flow_res, vis_0, vis_N, tau = cache
+        B, _, H, W = vis_0.shape
+        t = tau.to(vis_0.dtype).reshape(-1)
+        if t.numel() == 1:
+            t = t.expand(B)
+        t = t.view(B, 1, 1, 1)
+
+        res_0 = flow_res[:, 0:2]
+        res_N = flow_res[:, 2:4]
+
+        # Backward-warp convention: flow_warp(x, f) samples x at p + f, so the
+        # forward displacement tau*flow + residual is negated here.
+        flow_0t = -(t * flow_01 + res_0)
+        flow_1t = -((1.0 - t) * flow_10 + res_N)
+        pred_0 = flow_warp(vis_0, flow_0t)
+        pred_N = flow_warp(vis_N, flow_1t)
+
+        gt = vis_gt
+        if gt.shape[-2:] != pred_0.shape[-2:]:
+            gt = F.interpolate(gt, size=pred_0.shape[-2:],
+                               mode='bilinear', align_corners=False)
+
+        with torch.no_grad():
+            # In-bounds mask: a source pixel outside the frame carries no info.
+            ys = torch.arange(H, device=vis_0.device, dtype=vis_0.dtype).view(1, 1, H, 1)
+            xs = torch.arange(W, device=vis_0.device, dtype=vis_0.dtype).view(1, 1, 1, W)
+            inb = []
+            for fl in (flow_0t, flow_1t):
+                sy = ys + fl[:, 1:2]
+                sx = xs + fl[:, 0:1]
+                inb.append(((sy >= 0) & (sy <= H - 1) &
+                            (sx >= 0) & (sx <= W - 1)).to(vis_0.dtype))
+            mag = torch.max(flow_01.norm(dim=1, keepdim=True),
+                            flow_10.norm(dim=1, keepdim=True))
+            motion = (mag / max(self.flow_sup_motion_ref, 1e-6)).clamp(0.0, 1.0)
+            w_base = 1.0 + self.flow_sup_motion_gain * motion
+
+        w0 = w_base * inb[0]
+        wN = w_base * inb[1]
+        denom = w0.sum() + wN.sum() + 1e-6
+        loss = ((pred_0 - gt).abs() * w0).sum() + ((pred_N - gt).abs() * wN).sum()
+        loss = loss / denom
+
+        with torch.no_grad():
+            self._temporal_stats['flow_res_abs_mean'] = res_0.abs().mean().item()
+            self._temporal_stats['flow_res_abs_max'] = res_0.abs().max().item()
+            self._temporal_stats['flow_sup_w_mean'] = (w0.mean() + wN.mean()).item() * 0.5
+            # Endpoint->middle warp error with and without the learned residual:
+            # an apples-to-apples monitor of what the head is actually buying.
+            base = flow_warp(vis_0, -t * flow_01)
+            self._temporal_stats['flow_err_base'] = (base - gt).abs().mean().item()
+            with_res = flow_warp(vis_0, -(t * flow_01.detach() + res_0.detach()))
+            self._temporal_stats['flow_err_res'] = (with_res - gt).abs().mean().item()
+        return loss
 
     def get_aow_regularization(self):
         """Regularize the learned AOW window map.

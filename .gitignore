@@ -32,3 +32,13 @@ wandb/
 Thumbs.db
 overfit_vis/
 jobs/
+# Local scratch: one-shot patch scripts, historical file copies, debug renders
+scratch/
+archive/
+results_viz/
+*.bak_*
+*.log
+*.mp4
+/f_*.png
+/zoom_*.png
+/gauss_*.png

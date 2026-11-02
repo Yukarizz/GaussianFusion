@@ -113,6 +113,31 @@ def load_rgb(path):
     return Image.open(path).convert('RGB')
 
 
+def save_mp4(frames, path, fps):
+    """Write frames to MP4 with an exact timebase (GIF cannot do 60 fps).
+
+    GIF frame delays are stored in centiseconds, so 16.7 ms becomes 10 ms and the
+    clip plays 1.67x too fast; that is the main source of perceived flicker.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        print('[demo] cv2 not available, skipping MP4')
+        return
+    if not frames:
+        return
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w, h = frames[0].size
+    w, h = w - w % 2, h - h % 2          # h264 needs even dimensions
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*'mp4v'), float(fps), (w, h))
+    for f in frames:
+        vw.write(cv2.cvtColor(np.array(f.crop((0, 0, w, h))), cv2.COLOR_RGB2BGR))
+    vw.release()
+    print(f'[demo] wrote {path} ({len(frames)} frames @ {fps:g} fps)')
+
+
 def save_gif(frames, path, fps=30, loop=0):
     if len(frames) == 0:
         return
@@ -292,6 +317,12 @@ def run_m3svd_gif_test(args, model, device):
             output_dir / f'{video}_fused_interp_x{scale_h:g}_N{args.anchor_interval}_f{interp_factor}.gif',
             fps=fused_fps,
         )
+        if args.save_mp4:
+            save_mp4(
+                fused_frames,
+                output_dir / f'{video}_fused_interp_x{scale_h:g}_N{args.anchor_interval}_f{interp_factor}.mp4',
+                fps=fused_fps,
+            )
 
         print(f'Saved GIFs for {video} -> {output_dir} ({len(clip_pairs)} source frames, {len(fused_frames)} fused frames)')
 
@@ -416,6 +447,8 @@ def main():
                         help='1-indexed first frame in each test video')
     parser.add_argument('--anchor_interval', type=int, default=4,
                         help='Temporal distance between the two anchor frames used for each fused output')
+    parser.add_argument('--save_mp4', action='store_true',
+                        help='Also write MP4 (exact fps; GIF cannot represent 60fps)')
     parser.add_argument('--save_frames', action='store_true',
                         help='Also save fused PNG frames for each video')
     parser.add_argument('--random_pair_sweep', action='store_true',

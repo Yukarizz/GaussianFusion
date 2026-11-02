@@ -1,0 +1,150 @@
+# GaussianFusion Training Configuration
+# Paper-aligned multi-modal temporal fusion with 2D Gaussian splatting
+# (compressed for a single RTX 5090, ~32GB VRAM)
+
+seed: 42
+
+# Model
+model:
+  name: gaussian-fusion
+  args:
+    encoder_spec:
+      name: edsr-baseline
+      args:
+        n_resblocks: 8          # 16 -> 8  (compression)
+        n_feats: 48             # 64 -> 48 (compression)
+        res_scale: 1
+        scale: [1]
+        no_upsampling: true
+        n_colors: 48
+        rgb_range: 1
+        pretrained_path: null
+    flow_model: spynet           # 本机无 SEA-RAFT 权重(Tartan-C-T-TSKH 不存在)，用已缓存的 sintel-final
+    searaft_pretrained: /root/autodl-tmp/GaussianFusion/models/weights/Tartan-C-T-TSKH-spring540x960-S.pth
+    spynet_pretrained: sintel-final
+    n_feats: 48                 # 64 -> 48 (compression)
+    freeze_spynet: true
+    occ_threshold: 5.0
+    gaussian_render_mode: motion
+    motion_force_dense: false
+    motion_dense_mode: none
+    full_res_color: false       # 全分辨率颜色预测（实验表明非关键；关闭以保持论文对齐 + 兼容已有 checkpoint）
+    flow_driven_xyz: false      # 论文规定：flow 只用于构造 F_tau，不再驱动 xyz（double motion compensation）
+    occ_fusion: true            # CGM 用前后向一致性遮挡融合替代坍缩的学习 mask（消除双影）
+    occ_gamma: 4.0              # 遮挡 mask 陡峭度（越大越接近硬选择）
+    occ_gamma_flow_ref: 10.0    # 自适应 gamma 的光流幅值参考（大位移下软化遮挡惩罚）
+    motion_window_gain: 4.0     # 光流幅值 -> offset 窗口放大的增益
+    motion_window_max: 5     # offset 窗口放大上限（大位移需要更大窗口）
+    motion_window_flow_ref: 20.0  # 达到该光流幅值时窗口放大 gain 倍
+    # AOW 正则形状：w 是 {1..10} 的 softmax 凸组合，恒 >=1，故旧的 (w-1).abs()
+    # 等价于 (w-1)，是一路把窗口往最小值拖，与大运动需要大窗口直接对抗。
+    aow_penalty: motion_hinge  # l1(旧) | hinge(全局上限) | motion_hinge(逐像素上限)
+    aow_window_cap: 10.0       # 运动最强处允许的窗口上限（= window_bank 最大值）
+    # 残差光流：光流网络冻结，且下游按「匀速线性」把位移取为 tau*flow，无人能纠正
+    # 该假设的偏差。小头预测该偏差，最后一层 zero-init，第 0 步等价于原 pipeline。
+    residual_flow: true
+    residual_flow_hidden: 64
+    residual_flow_max: 32.0
+    # ---- 残差光流自监督（治拖影）----
+    # 渲染通路的重建在运动区不如一次半程光流 warp：实测 |err| 0.1997 vs
+    # 0.1628；而 warp 到中间帧的"直达光流"能到 0.1133。差的那 ~0.05 全部
+    # 来自"匀速直线"假设，冻结的光流网修不了。ResidualFlowHead 专门预测
+    # 这个偏差，但此前完全没有监督、且零初始化 -> 输出恒为 0。
+    # 这里给它加中间帧自监督：warp(V0, -(tau*F01 + res0)) 逼近 vis_gt。
+    flow_sup_motion_gain: 2.0   # 运动区权重 1 -> 3，静止区几乎不参与
+    flow_sup_motion_ref: 6.0    # |flow| 达到 6px 即视为满权运动区
+    # 多尺度共享 offset head（FILM 方案 C，治大尺度运动）：把单次 tanh 回归
+    # 拆成 coarse-to-fine 金字塔逐级累加残差。默认 false 保持 baseline 不变。
+    multiscale_offset: True
+    multiscale_offset_levels: 5     # ps 网格 56x56，最多可下采样到 56/16=3.5px，5 层足够
+    multiscale_offset_specialized: 2  # 最细 2 层各自独立，其余粗层共享同一实例
+    multiscale_offset_hidden: 64
+    multiscale_offset_convs: 3
+    # 累积偏移的硬上限（ps 网格像素；1 ps px = 2 输出像素 @scale=1）。
+    # 多尺度金字塔每层把粗层偏移 ×2 累加，最粗层原始输出在最细层被放大 16×，
+    # 而残差头最后一层无激活 → 约 60% 随机初始化会在数百步内发散：
+    # 高斯中心飞出画布 → 渲染输出退化为常量背景 → 梯度链断裂 → 训练假收敛。
+    # 设为 0 可恢复原（会发散的）行为。
+    multiscale_offset_max: 16.0
+    # soft = cap*tanh(off/cap)：平滑有界、梯度不消失（推荐）；
+    # hard = clamp：边界处梯度为 0，实测收敛明显更慢。
+    multiscale_offset_clamp: soft
+    # 协方差先验字典 / CRAM 的 softmax 温度。
+    # 原实现没有温度：similarity 尺度小 → 730 个先验基的权重近乎均匀 →
+    # 协方差恒为 0 → 半径被 min_std 锁死（所有高斯一样大），细节被平均掉。
+    # 改为余弦相似度 + 可学习温度后，每个高斯能选出不同的先验。
+    cov_temperature: 0.0   # 0 = 关闭（实测温度让协方差坍缩到字典最大值，锐度比 0.497->0.101）
+    cra_temperature: 0.0    # 0 = 关闭（同上）
+    # 颜色头 sigmoid(logits - shift)：shift=2.0 会把 logits(std~2.4, 极值±38)
+    # 压成近二值噪声，导致每高斯颜色变成空间噪声 -> 渲染糊。
+    # 实测 shift=0 时单样本 PSNR(对融合目标) 21.38 dB，shift=2.0 仅 12.41 dB。
+    color_shift: 0.0
+    # 高斯标准差下限（输出像素）。网格间距只有 2px，下限 0.85 会让每个高斯
+    # 覆盖约 3 倍间距 -> 过度重叠 -> 糊。降到 0.5 后单样本实测：
+    # 对融合目标 PSNR 21.38->21.68 dB，距理论上限 1.25->0.96 dB。
+    min_std_base: 0.5
+    warp_inject: False         # res 实验里关闭，单独隔离 warp_residual 的作用
+    warp_residual: True        # out = maxY(warp(V),warp(I)) + 零初始化残差
+    # 层归属掩码路由：把"两端固定 0.5 平均"换成逐像素选择哪一端。
+    # 实测（5 片段）：有完美层图 -> ghost 45.9→29.7、sharp_mot 0.720→0.941；
+    # 只在 58.5% 可判定像素上决策，效果等同完美层图。这是九轮里最大的杠杆。
+    mask_router: True
+
+# Training dataset
+train_dataset:
+  name: m3svd-temporal-fusion
+  args:
+    root_path: ./data/M3SVD
+    split: train
+    vis_modality: visible_Enhance
+    ir_modality: infrared_Enhance
+    n_min: 8                   # 相邻帧插帧 (gap=1: 帧 i 与 i+2, GT 为 i+1, tau=0.5)
+    n_max: 8
+    scale_min: 1.0
+    scale_max: 1.0
+    patch_size: 224            # 256 -> 224 (compression)
+    augment: true
+    # 空间采样：M3SVD 帧为 480x640，224 窗口只覆盖 16% 画面，而位移 >10px 的
+    # 像素仅约 3%，均匀随机裁剪绝大多数落在静止背景上，模型很少见到大运动。
+    crop_strategy: hybrid      # random | motion | resize | hybrid
+    motion_crop_prob: 0.80     # 按帧间运动能量挑选裁剪位置的比例
+    resize_crop_prob: 0.00     # 原 0.10：这类样本整帧缩到 224（内容缩小 2.1x），与评估不一致
+    motion_crop_gamma: 32.0    # 能量加权指数：实测 >10px 像素占比 3.0%->10.1%，
+                               # 每样本最大位移 P50 5.0->16.1；再往上收益 <0.4%
+    motion_crop_downscale: 8   # 能量图降采样倍率（滤除纹理噪声与压缩伪影）
+
+# Training hyperparameters
+batch_size: 8                  # 16 -> 8 (compression for 32GB VRAM)
+num_workers: 8
+epochs: 3
+warmup_epochs: 1
+lr: 3.0e-5
+# 零初始化头要走到 logit=±3 才能表达"选层"，主 lr 差两个数量级
+head_lr: 1.5e-3
+weight_decay: 0
+use_amp: true
+save_every: 1
+val_every: 2
+# Loss weights
+lambda_int: 1.0
+lambda_color: 1.0
+lambda_grad: 2.0
+lambda_temporal: 0.0           # CGM 不再产生对抗坍缩正则
+lambda_aux_vis: 1.0            # F_tau -> Vi_tau 重建损失（保留可见光中间内容）
+lambda_aux_ir: 1.0             # F_tau -> IR_tau 重建损失（保留红外热源中间内容）
+lambda_aow: 0               # AOW 窗口正则：抑制 SIREN 坍缩到最大窗口
+lambda_edge: 0.0            # 实测：edge loss 权重 0.25/1.0 能把锐度比拉到 1.03/1.06，但整体 PSNR 掉 5~6 dB，净负收益
+lambda_tc: 5.0                # 时间一致性：相邻 tau 输出差分匹配目标差分（治闪烁）；λ=5 使该项与 loss_int 同量级
+lambda_cov: 0.0               # α 二值化罚：实测把 alpha 钉死、结果变差，关闭
+lambda_flow: 2.0
+lambda_wgrad: 2.0             # 运动区加权梯度损失（治运动物体发糊）
+lambda_sel: 0.0               # 由 mask_router 取代（选边作为掩码，不再作为逐像素回归）
+lambda_fres: 1.0              # 特权光流监督：用中间帧 GT 算出 A->mid / N->mid 光流，直接回归残差（治几何错位/涂抹）
+lambda_anti: 0.0              # 反拖影硬样本损失：实测清晰度代价过大，默认关闭
+# 层归属监督：GT 中间帧只在训练时用（特权信息，与 lambda_fres 同源）
+lambda_mask: 2.0             # BCE：conf>mask_tau 的像素标 0/1，其余 ignore
+mask_tau: 0.01               # |e0-e1| 门限；τ=0.01 覆盖约 43-58% 画面
+lambda_bin: 0.2               # m*(1-m)：减弱一半，BCE 已足够推离 0.5
+lambda_tvm: 0.0
+                             # 重点惩罚边缘/纹理处的高频缺失（L1 本身偏"平均解"）
+edge_gamma: 1.0             # 边缘权重的指数，>1 更集中在强边缘

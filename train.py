@@ -44,8 +44,10 @@ def setup_distributed():
     """
     if 'RANK' in os.environ:
         dist.init_process_group(backend='nccl')
-        torch.cuda.set_device(0)  # Each process should see only 1 GPU
-        return 0
+        # 每个 rank 绑定自己的那张卡（否则多进程会全部挤在物理 0 号卡上）
+        local_rank = int(os.environ.get('LOCAL_RANK', 0))
+        torch.cuda.set_device(local_rank)
+        return local_rank
     return 0
 
 
@@ -84,6 +86,94 @@ class GradientLoss(nn.Module):
 
 
 
+def F_interp(x, size):
+    """Bilinear resize for the router map (kept local to avoid a torch.nn
+    functional import churn at module scope)."""
+    import torch.nn.functional as _F
+    return _F.interpolate(x, size=size, mode='bilinear', align_corners=False)
+
+
+class LapLoss(nn.Module):
+    """Laplacian-pyramid L1 loss (the reconstruction objective RIFE trains with).
+
+    Plain L1 is minimised by anything that preserves local means, so a renderer
+    can lower it by averaging the two anchors towards grey -- that is precisely
+    the failure mode measured here. Splitting the residual into a Gaussian
+    pyramid and summing L1 at every level removes that escape: a blurred
+    prediction still matches at the coarse levels but pays at the fine ones.
+    """
+
+    def __init__(self, max_levels=5, channels=1):
+        super().__init__()
+        self.max_levels = max_levels
+        self.ch = channels
+        k = torch.tensor([[1., 4., 6., 4., 1.],
+                          [4., 16., 24., 16., 4.],
+                          [6., 24., 36., 24., 6.],
+                          [4., 16., 24., 16., 4.],
+                          [1., 4., 6., 4., 1.]]) / 256.
+        self.register_buffer('k5', k.view(1, 1, 5, 5).repeat(channels, 1, 1, 1))
+
+    def _blur(self, x):
+        # the criterion is never .to(device) in train.py, so follow the input
+        k = self.k5.to(device=x.device, dtype=x.dtype)
+        return F.conv2d(F.pad(x, (2, 2, 2, 2), mode='reflect'), k,
+                        groups=self.ch)
+
+    def _pyramid(self, x):
+        out = []
+        cur = x
+        for _ in range(self.max_levels):
+            down = self._blur(cur)[:, :, ::2, ::2]
+            up = F.interpolate(down, size=cur.shape[-2:], mode='bilinear',
+                               align_corners=False)
+            out.append(cur - self._blur(up))
+            cur = down
+        return out
+
+    def forward(self, pred, target):
+        # keep the pyramid in fp32: under AMP the fp16 conv loses the fine levels
+        pred, target = pred.float(), target.float()
+        return sum(F.l1_loss(a, b) for a, b in
+                   zip(self._pyramid(pred), self._pyramid(target)))
+
+
+class CensusLoss(nn.Module):
+    """Census-transform (local binary pattern) loss -- the other half of RIFE's objective.
+
+    L1 and the Laplacian pyramid compare absolute intensities. That charges the
+    model for a global exposure/gain change between the two anchors even when
+    the structure it produced is right, and it scores a texture that is merely
+    displaced by one pixel about as badly as a smeared one. The census
+    transform replaces each pixel by the sign pattern of its 3x3 neighbourhood:
+    invariant to any monotone brightness change, maximally sensitive to local
+    contrast rather than local mean.
+
+    It is the component of RIFE's recipe that acts on the failure measured
+    here. The 8-frame gap contains auto-exposure jumps (measured: frame 456-457
+    of 1207_1712 shifts mean luma 0.3916 -> 0.4139, and Spynet reads that as a
+    uniform 41 px translation), and the visible defect -- translucent double
+    edges -- is a *pattern* error, not a brightness error.
+    """
+
+    def __init__(self, channels=1, kernel=3):
+        super().__init__()
+        self.ch = channels
+        self.k = kernel
+        self.pad = kernel // 2
+
+    def _census(self, x):
+        x = x.float()
+        n = self.k * self.k
+        neigh = F.unfold(F.pad(x, (self.pad,) * 4, mode='replicate'), self.k)
+        center = x.reshape(x.shape[0], x.shape[1], -1)
+        center = center.repeat_interleave(n, dim=1)
+        return torch.sign(neigh - center)
+
+    def forward(self, pred, target):
+        return F.l1_loss(self._census(pred), self._census(target.detach()))
+
+
 class FusionLoss(nn.Module):
     """
     Decoupled combined loss for multi-modal temporal fusion.
@@ -96,19 +186,64 @@ class FusionLoss(nn.Module):
     3. Gradient Target: max(|grad_vis|, |grad_ir|) to preserve sharpest textures from both modalities.
     """
 
-    def __init__(self, lambda_int=1.0, lambda_color=1.0, lambda_grad=5.0,
+    def __init__(self, lambda_int=1.0, lambda_lap=0.0,
+                 lambda_color=1.0, lambda_grad=5.0,
                  lambda_temporal=0.0, lambda_aux_vis=0.0, lambda_aux_ir=0.0,
-                 lambda_aow=0.0, channels=3):
+                 lambda_aow=0.0, lambda_edge=0.0, edge_gamma=1.0,
+                 lambda_tc=0.0, lambda_cov=0.0, lambda_flow=0.0, channels=3,
+                 lambda_anti=0.0, lambda_wgrad=0.0, lambda_sel=0.0,
+                 lambda_fres=0.0, lambda_ar=0.0,
+                 lambda_mask=0.0, mask_tau=0.01, lambda_bin=0.0,
+                 lambda_tvm=0.0, lambda_census=0.0, lambda_ghost=0.0,
+                 lambda_ssim=0.0):
         super().__init__()
         self.lambda_int = lambda_int
+        self.lambda_lap = float(lambda_lap)
         self.lambda_color = lambda_color  # 色彩损失权重
         self.lambda_grad = lambda_grad 
         self.lambda_temporal = lambda_temporal
         self.lambda_aux_vis = lambda_aux_vis
         self.lambda_aux_ir = lambda_aux_ir
         self.lambda_aow = lambda_aow      # AOW 窗口正则（抑制 SIREN 坍缩到最大窗口）
+        # 边缘加权的梯度损失：普通 L1 梯度项对"高频缺失"的惩罚太弱，
+        # 模型很容易收敛到"平均色"（输出糊）。这里用 GT 梯度幅值作权重，
+        # 让边缘/纹理处的梯度误差被显著放大。
+        self.lambda_edge = lambda_edge
+        # Temporal consistency: match the frame-to-frame difference of the
+        # output against that of the target. Temporal counterpart of loss_grad.
+        self.lambda_tc = lambda_tc
+        self.lambda_anti = lambda_anti
+        self.lambda_wgrad = lambda_wgrad
+        self.lambda_sel = lambda_sel
+        self.lambda_fres = lambda_fres
+        self.lambda_ar = float(lambda_ar)
+        # Layer-assignment mask: privileged distillation (see patch_mask.py)
+        self.lambda_mask = float(lambda_mask)
+        self.mask_tau = float(mask_tau)
+        self.lambda_bin = float(lambda_bin)
+        self.lambda_tvm = float(lambda_tvm)
+        self.lambda_census = float(lambda_census)
+        self.lambda_ghost = float(lambda_ghost)
+        # Structural term. Every moving-object failure so far is a *structure*
+        # error (one surface rendered as two), which L1 and PSNR both reward
+        # blurring away. SSIM compares local mean/variance/covariance, so a
+        # half-transparent double exposure is charged at full strength.
+        self.lambda_ssim = float(lambda_ssim)
+        # Opacity binarization regularizer: punishes "in-between" per-Gaussian
+        # alpha. An ambiguous alpha is what makes a moving object render as a
+        # weighted average of itself and the background (semi-transparent
+        # smear), because the rasterizer normalizes by the weight sum.
+        self.lambda_cov = lambda_cov
+        # Weight for the residual-flow self-supervision (see
+        # GaussianFusion.compute_flow_selfsup). Lambda=0 disables it entirely
+        # and the model is bit-identical to the previous behaviour.
+        self.lambda_flow = lambda_flow
+        self.edge_gamma = edge_gamma
         
         self.l1 = nn.L1Loss()
+        self.lap_loss = LapLoss(max_levels=5, channels=1)
+        self.census_loss = CensusLoss(channels=1, kernel=3)
+        self.ssim_loss = kornia.losses.SSIMLoss(window_size=11, reduction='mean')
         self.grad_operator = GradientLoss(channels=channels)
 
     def _weighted_l1(self, pred, target, weight):
@@ -121,7 +256,11 @@ class FusionLoss(nn.Module):
         return (diff * w).sum() / (w.sum() + 1e-8)
 
     def forward(self, fused, vis_gt, ir_gt, temporal_loss=None, aux_outputs=None,
-                aow_loss=None):
+                aow_loss=None, fused2=None, vis_gt2=None, ir_gt2=None,
+                cov_loss=None, flow_loss=None, blend_ref=None,
+                ghost_ref=None,
+                warp_pair=None, fres_loss=None, ar_pair=None,
+                mask_map=None):
         """
         Args:
             fused: Model output [B, 3, H, W] (RGB).
@@ -163,13 +302,71 @@ class FusionLoss(nn.Module):
             target_grad = torch.max(grad_vis, grad_ir) 
             
         loss_grad = self.l1(grad_fused, target_grad)
+
+        # SSIM against the fusion target itself: max-Y luminance with the
+        # visible chroma. Built from the tensors already on hand, so this is
+        # one ycbcr->rgb conversion and no extra network.
+        loss_ssim = fused.new_tensor(0.0)
+        if self.lambda_ssim > 0:
+            with torch.no_grad():
+                _tgt_rgb = kornia.color.ycbcr_to_rgb(
+                    torch.cat([target_int, vis_cbcr], dim=1)).clamp(0.0, 1.0)
+            loss_ssim = self.ssim_loss(fused.clamp(0.0, 1.0), _tgt_rgb)
+
+        # 边缘加权梯度损失：权重 = 目标梯度幅值（归一化到均值 1），
+        # 只在"应该有强边缘"的位置重点惩罚梯度误差。
+        loss_edge = fused.new_tensor(0.0)
+        if self.lambda_edge > 0:
+            with torch.no_grad():
+                w_edge = target_grad.abs().mean(dim=1, keepdim=True) ** self.edge_gamma
+                w_edge = w_edge / (w_edge.mean() + 1e-6)
+            diff_grad = (grad_fused - target_grad).abs()
+            loss_edge = (diff_grad * w_edge).sum() / (w_edge.expand_as(diff_grad).sum() + 1e-8)
         
         # ==========================================
         # 综合计算
         # ==========================================
-        total = (self.lambda_int * loss_int + 
-                 self.lambda_color * loss_color + 
-                 self.lambda_grad * loss_grad)
+        loss_lap = self.lap_loss(fused_y, target_int)
+        loss_census = fused.new_tensor(0.0)
+        if self.lambda_census > 0:
+            # On the luminance plane only: chroma carries no structure the
+            # visible anchor does not already supply, and a census pattern is
+            # meaningless where there is no contrast.
+            loss_census = self.census_loss(fused_y, target_int)
+        # Ghost-projection loss.
+        #
+        # `ghost_ref` is the half-half double exposure in the TARGET's own space
+        # (max(Y of the averaged visible pair, Y of the averaged IR pair)), so
+        # ghost_ref - target_int IS the ghost direction in image space. Measured
+        # on 12 clean large-motion windows, every variant so far keeps ~65% of
+        # that component along it (ghost coefficient 0.647-0.681, blend = 1.0):
+        # the translucent doubling is two thirds intact, which is exactly what
+        # the eye reports. PSNR and LPIPS cannot see it -- they reward the blend
+        # (24.87 dB / 0.1312) over the model (23.26 / 0.2388) -- so they have
+        # been ranking the wrong thing.
+        #
+        # This term charges only the component of the error that points ALONG
+        # the ghost direction (relu, so erring away is free), normalised per
+        # sample so its scale does not depend on how violently the object moved.
+        # Minimising it forces the output to commit to one surface instead of
+        # splitting the difference between the two exposures.
+        loss_ghost = fused.new_tensor(0.0)
+        if self.lambda_ghost > 0 and ghost_ref is not None:
+            with torch.no_grad():
+                g_dir = ghost_ref - target_int
+                if g_dir.shape[-2:] != fused_y.shape[-2:]:
+                    g_dir = F_interp(g_dir, fused_y.shape[-2:])
+                g_dir = g_dir / (g_dir.pow(2).mean(dim=(2, 3), keepdim=True)
+                                 .sqrt() + 1e-6)
+            e = fused_y - target_int
+            loss_ghost = (torch.relu(e * g_dir) ** 2).mean()
+        total = (self.lambda_int * loss_int +
+                 self.lambda_lap * loss_lap +
+                 self.lambda_census * loss_census +
+                 self.lambda_ghost * loss_ghost +
+                 self.lambda_color * loss_color +
+                 self.lambda_grad * loss_grad +
+                 self.lambda_ssim * loss_ssim)
         if temporal_loss is None:
             temporal_loss = fused.new_tensor(0.0)
         total = total + self.lambda_temporal * temporal_loss
@@ -200,21 +397,208 @@ class FusionLoss(nn.Module):
 
         total = total + self.lambda_aux_vis * loss_aux_vis + self.lambda_aux_ir * loss_aux_ir
 
+        # ==========================================
+        # 3. 时间一致性损失 (Temporal Consistency)
+        # ==========================================
+        # 同一组锚点下渲染 tau_k 与 tau_{k+1}（两者都对应真实 GT 帧），要求
+        # 输出的帧间差分与目标的帧间差分一致：
+        #   静止区域 目标差分≈0 -> 输出被强制不闪
+        #   运动区域 允许与真值等量的位移 -> 不会被压糊
+        # 这是 loss_grad（空间 Sobel）在时间维上的对应物。
+        loss_tc = fused.new_tensor(0.0)
+        if self.lambda_tc > 0 and fused2 is not None:
+            f2_y = kornia.color.rgb_to_ycbcr(fused2)[:, 0:1, :, :]
+            v2_y = kornia.color.rgb_to_ycbcr(vis_gt2)[:, 0:1, :, :]
+            t2_int = torch.max(v2_y, ir_gt2[:, 0:1, :, :])
+            loss_tc = self.l1(f2_y - fused_y, t2_int - target_int)
+        total = total + self.lambda_tc * loss_tc
+
         loss_aow = fused.new_tensor(0.0)
         if aow_loss is not None:
             loss_aow = aow_loss
         total = total + self.lambda_aow * loss_aow
 
+        loss_cov = fused.new_tensor(0.0)
+        if cov_loss is not None:
+            loss_cov = cov_loss
+        total = total + self.lambda_cov * loss_cov
+
+        loss_flow = fused.new_tensor(0.0)
+        if flow_loss is not None:
+            loss_flow = flow_loss
+        total = total + self.lambda_flow * loss_flow
+
+        # ---- Anti-ghosting: hard-example mining on smeared pixels ----
+        # Non-zero only where the output is currently closer to the naive
+        # double exposure than to the ground truth -- exactly the pixels the
+        # ghost% diagnostic counts. Everywhere else the relu is 0, so the term
+        # adds neither loss nor gradient.
+        loss_anti = fused.new_tensor(0.0)
+        if self.lambda_anti > 0 and blend_ref is not None:
+            e_gt = (fused - vis_gt).abs().mean(dim=1, keepdim=True)
+            e_bl = (fused - blend_ref).abs().mean(dim=1, keepdim=True)
+            with torch.no_grad():
+                w = (vis_gt - blend_ref).abs().mean(dim=1, keepdim=True)
+                w = w / (w.mean() + 1e-6)
+            loss_anti = (torch.relu(e_gt - e_bl) * w).mean()
+        total = total + self.lambda_anti * loss_anti
+
+        # ---- Motion-weighted gradient loss ----
+        # Same idea as loss_grad but weighted by how much a pixel moves: static
+        # pixels already reproduce detail well, so the unweighted term spends
+        # almost all of its gradient budget where it is not needed.
+        loss_wgrad = fused.new_tensor(0.0)
+        if self.lambda_wgrad > 0 and blend_ref is not None:
+            with torch.no_grad():
+                mo = (vis_gt - blend_ref).abs().mean(dim=1, keepdim=True)
+                mo = mo / (mo.mean() + 1e-6)
+                gw = 1.0 + 2.0 * mo.clamp(0.0, 4.0)
+            loss_wgrad = ((_grad_map(fused) - _grad_map(vis_gt)).abs()
+                          * gw[..., :-1, :-1]).mean()
+        total = total + self.lambda_wgrad * loss_wgrad
+
+        # ---- Endpoint selection: commit to one warp, never average ----
+        # In motion regions the two warped endpoints disagree, and an L1/PSNR
+        # objective is minimised by their AVERAGE -- which is precisely the
+        # semi-transparent double exposure the user reports. The target frame is
+        # available here, so we can say, per pixel, WHICH endpoint is correct.
+        #
+        # Both candidates are evaluated in the SAME space as the training target
+        # (luma, max-Y fused): c = max(Y(warp(V)), warp(I)). The first version
+        # selected between raw visible warps and thereby fought the fusion
+        # objective -- it "won" 4 dB of ->gt and lost 4.65 dB of ->tgt by simply
+        # throwing the infrared channel away. Fusing before choosing makes the
+        # loss unable to win that way.
+        #
+        # Endpoint selection, gain-weighted (v3)
+        # Measured on top-20% motion pixels (probe_select_coverage.py):
+        #   e_avg (always average) 0.0999   <- what L1 converges to
+        #   e_out (current model)  0.1066
+        #   e_wta (always pick)    0.0656
+        # 74% of motion pixels have one endpoint within 0.08 of the target,
+        # 96% within 0.30 -- so "pick the right side" is worth ~34% of the
+        # motion error, and every L1/PSNR objective is blind to it: the average
+        # of two near-correct-but-disjoint warps IS the minimum of |x - target|
+        # whenever the target sits between them, and that average is exactly
+        # the semi-transparent double exposure the user reports.
+        #
+        # v1/v2 gated this with exp(-best/0.06), which measured out to only
+        # ~37% weight even at best=0.04 -- the supervision was effectively off
+        # in the hard pixels (that is why the gain was noise-level). A sweep
+        # showed the gate should be wide, so v3 drops the threshold entirely
+        # and weights by how much the average actually loses to the pick:
+        #   gain = relu(|avg - T| - |pick - T|)
+        # i.e. supervise exactly where averaging is the wrong answer.
+        loss_sel = fused.new_tensor(0.0)
+        if self.lambda_sel > 0 and warp_pair is not None:
+            c0, c1 = warp_pair          # [B,1,H,W] luma, max-Y fused
+            with torch.no_grad():
+                d0 = (c0 - target_int).abs()
+                d1 = (c1 - target_int).abs()
+                sel_y = torch.where(d0 <= d1, c0, c1).detach()
+                e_pick = torch.minimum(d0, d1)
+                e_avg = (0.5 * (c0 + c1) - target_int).abs()
+                gain = torch.relu(e_avg - e_pick)
+                wgt = (gain / (gain.mean() + 1e-6)).clamp(0.0, 4.0)
+            loss_sel = ((fused_y - sel_y).abs() * wgt).mean()
+        total = total + self.lambda_sel * loss_sel
+
+        # ---- Privileged flow-residual supervision ----
+        # Computed inside the model (it needs the cached flow pair and the
+        # oracle middle-frame flow), handed in pre-computed. Exact target, so
+        # this is a regression rather than a photometric hint.
+        loss_fres = fused.new_tensor(0.0)
+        # ---- Layer-assignment mask (privileged distillation) ----
+        # Measured: a perfect layer map takes ghost 45.9% -> 29.7% and
+        # sharp_mot 0.720 -> 0.941, and deciding on only the 8% most decidable
+        # pixels still gives 31.2%. So the map is the real lever, and it does
+        # not have to be complete.
+        #   e0/e1 = |endpoint candidate - target| ; conf = |e0 - e1|
+        #   label = (e0 <= e1) ; BCE where conf > tau, ignore elsewhere
+        # Ignoring is essential: where the two layers are photometrically
+        # identical the label is arbitrary, and forcing it is what collapses
+        # such heads back to 0.5 (= the average = the ghost).
+        loss_mask = fused.new_tensor(0.0)
+        loss_bin = fused.new_tensor(0.0)
+        loss_tvm = fused.new_tensor(0.0)
+        if self.lambda_mask > 0 and warp_pair is not None and mask_map is not None:
+            c0, c1 = warp_pair
+            with torch.no_grad():
+                e0 = (c0 - target_int).abs()
+                e1 = (c1 - target_int).abs()
+                conf = (e0 - e1).abs()
+                lab = (e0 <= e1).to(mask_map.dtype)
+                wsel = (conf > self.mask_tau).to(mask_map.dtype)
+            mm = mask_map.clamp(1e-4, 1.0 - 1e-4)
+            bce = -(lab * mm.log() + (1.0 - lab) * (1.0 - mm).log())
+            loss_mask = (bce * wsel).sum() / (wsel.sum() + 1e-6)
+            loss_bin = (mm * (1.0 - mm)).mean()
+            loss_tvm = ((mm[..., :, 1:] - mm[..., :, :-1]).abs().mean()
+                        + (mm[..., 1:, :] - mm[..., :-1, :]).abs().mean())
+        total = (total + self.lambda_mask * loss_mask
+                 + self.lambda_bin * loss_bin + self.lambda_tvm * loss_tvm)
+
+        if self.lambda_fres > 0 and fres_loss is not None:
+            loss_fres = fres_loss
+        total = total + self.lambda_fres * loss_fres
+
+        # ---- Endpoint alpha-router supervision ----
+        # Closed-form optimal per-pixel blend between the two fused endpoint
+        # candidates. Unlike "pick the closer endpoint" this target is smooth
+        # and defined everywhere, and unlike the L1 on the output it is not
+        # minimised by averaging: where one endpoint is clearly right a*->0/1,
+        # where the target genuinely sits between both a* stays mid and the
+        # average is the correct answer rather than a ghost.
+        loss_ar = fused.new_tensor(0.0)
+        if self.lambda_ar > 0 and ar_pair is not None:
+            alpha, c0, c1 = ar_pair
+            with torch.no_grad():
+                dc = c1 - c0
+                a_star = (((target_int - c0) * dc) / (dc * dc + 1e-4)).clamp(0.0, 1.0)
+                w_ar = torch.relu(dc.abs() - 0.02)
+                w_ar = (w_ar / (w_ar.mean() + 1e-6)).clamp(0.0, 4.0)
+            if alpha.shape[-2:] != a_star.shape[-2:]:
+                alpha = F_interp(alpha, a_star.shape[-2:])
+            loss_ar = ((alpha - a_star).abs() * w_ar).mean()
+        total = total + self.lambda_ar * loss_ar
+
+        total = total + self.lambda_edge * loss_edge
+
         return total, {
             'loss_int': loss_int.item(),
+            'loss_lap': loss_lap.item(),
+            'loss_census': loss_census.detach().item(),
+            'loss_ghost': loss_ghost.detach().item(),
             'loss_color': loss_color.item(),
             'loss_grad': loss_grad.item(),
+            'loss_ssim': loss_ssim.detach().item(),
             'loss_temporal': temporal_loss.detach().item(),
+            'loss_tc': loss_tc.detach().item(),
             'loss_aux_vis': loss_aux_vis.detach().item(),
             'loss_aux_ir': loss_aux_ir.detach().item(),
             'loss_aow': loss_aow.detach().item(),
+            'loss_cov': loss_cov.detach().item(),
+            'loss_flow': loss_flow.detach().item(),
+            'loss_anti': loss_anti.detach().item(),
+            'loss_wgrad': loss_wgrad.detach().item(),
+            'loss_sel': loss_sel.detach().item(),
+            'loss_fres': loss_fres.detach().item(),
+            'loss_ar': loss_ar.detach().item(),
+            'loss_mask': loss_mask.detach().item(),
+            'loss_edge': loss_edge.detach().item(),
             'loss_total': total.item(),
         }
+
+
+def _grad_map(x):
+    """Spatial gradient magnitude, [B,3,H-1,W-1].
+
+    gy is [B,3,H-1,W] and gx is [B,3,H,W-1]; each is cropped on its own
+    full-size axis so both end up [B,3,H-1,W-1].
+    """
+    gy = (x[:, :, 1:, :] - x[:, :, :-1, :]).abs()[..., :, :-1]
+    gx = (x[:, :, :, 1:] - x[:, :, :, :-1]).abs()[..., :-1, :]
+    return 0.5 * (gy + gx)
 
 
 def _resize_like(x, ref):
@@ -365,9 +749,17 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
         'loss_color': Averager(),
         'loss_grad': Averager(),
         'loss_temporal': Averager(),
+        'loss_tc': Averager(),
         'loss_aux_vis': Averager(),
         'loss_aux_ir': Averager(),
         'loss_aow': Averager(),
+        'loss_edge': Averager(),
+        'loss_cov': Averager(),
+        'loss_flow': Averager(),
+        'loss_anti': Averager(),
+        'loss_wgrad': Averager(),
+        'loss_sel': Averager(),
+        'loss_fres': Averager(),
     }
 
     use_amp = scaler is not None
@@ -382,18 +774,123 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
         ir_gt = batch['ir_gt'].to(device, non_blocking=True)
         tau = batch['tau'].to(device, non_blocking=True)
         scale = batch['scale'].to(device, non_blocking=True)
+        tau2 = batch['tau2'].to(device, non_blocking=True) if 'tau2' in batch else None
+        vis_gt2 = batch['vis_gt2'].to(device, non_blocking=True) if 'vis_gt2' in batch else None
+        ir_gt2 = batch['ir_gt2'].to(device, non_blocking=True) if 'ir_gt2' in batch else None
 
         # Forward with AMP (pass full tau tensor for per-sample temporal blending)
         raw_model = model.module if dist.is_initialized() else model
+        # Arm the residual-flow cache for exactly this (first) forward pass.
+        if ((criterion.lambda_flow > 0 or criterion.lambda_fres > 0)
+                and hasattr(raw_model, 'arm_flow_selfsup')):
+            raw_model.arm_flow_selfsup()
+        # Arm the endpoint-warp cache for exactly this (first) forward pass.
+        if (criterion.lambda_sel > 0 or criterion.lambda_mask > 0) and hasattr(raw_model, 'arm_warp_pair'):
+            raw_model.arm_warp_pair()
         with torch.amp.autocast('cuda', enabled=use_amp):
             fused = model(vis_0, ir_0, vis_N, ir_N, scale=scale, tau=tau)
             temporal_loss = raw_model.get_temporal_regularization() if hasattr(raw_model, 'get_temporal_regularization') else None
             aux_outputs = raw_model.get_aux_outputs() if hasattr(raw_model, 'get_aux_outputs') else None
             aow_loss = raw_model.get_aow_regularization() if hasattr(raw_model, 'get_aow_regularization') else None
+            # The two warped endpoints of the FIRST forward (tau2 would
+            # overwrite the cache, and the flag is cleared on the first write).
+            warp_pair = (raw_model.get_warp_pair()
+                         if (criterion.lambda_sel > 0 or criterion.lambda_mask > 0)
+                         and hasattr(raw_model, 'get_warp_pair') else None)
+            mask_map = (raw_model.get_mask_map()
+                        if criterion.lambda_mask > 0
+                        and hasattr(raw_model, 'get_mask_map') else None)
+            ar_pair = (raw_model.get_alpha_router()
+                       if criterion.lambda_ar > 0
+                       and hasattr(raw_model, 'get_alpha_router') else None)
+            # Second render at the neighbouring tau. get_aux_outputs() returned
+            # the dict object of the first pass, and the next forward rebinds
+            # self._aux_outputs, so the reference above stays valid.
+            if criterion.lambda_tc > 0 and tau2 is not None:
+                fused2 = model(vis_0, ir_0, vis_N, ir_N, scale=scale, tau=tau2)
+            else:
+                fused2 = None
+
+            # Opacity regularizer must be read AFTER the last forward pass,
+            # because every forward() resets the accumulator.
+            cov_loss = (raw_model.get_cov_regularization()
+                        if hasattr(raw_model, 'get_cov_regularization') else None)
+
+            # Residual-flow self-supervision. Must be read before the optional
+            # tau2 forward below, which would overwrite the cache.
+            flow_loss = (raw_model.compute_flow_selfsup(vis_gt)
+                         if criterion.lambda_flow > 0
+                         and hasattr(raw_model, 'compute_flow_selfsup') else None)
+
+            # Privileged flow supervision: run SpyNet A->mid and N->mid. Those
+            # flows are ~30% better than the half-flow, so the residual head
+            # gets an exact target instead of a photometric hint.
+            flow_res_loss = None
+            if (criterion.lambda_fres > 0
+                    and hasattr(raw_model, 'compute_flow_res_sup')):
+                with torch.no_grad():
+                    fm0 = raw_model.spynet(vis_0, vis_gt)
+                    fm1 = raw_model.spynet(vis_N, vis_gt)
+                flow_res_loss = raw_model.compute_flow_res_sup(fm0, fm1, vis_gt)
+                if global_step == 0 and is_main_process() and flow_res_loss is not None:
+                    st = raw_model.get_flow_res_stats()
+                    print('  flow-res: |res|=%.2fpx |target|=%.2fpx loss=%.4f'
+                          % (st.get('res_mag', 0.0), st.get('tgt_mag', 0.0),
+                             float(flow_res_loss)))
+
+            # ---- 渲染通路自检（首个 batch）----
+            # gsplat 的 CUDA 扩展是按 GPU 架构编译的（本机仅 sm_86 / RTX 3090）。
+            # 若在其它架构（如 sm_75 的 2080 Ti）上运行，kernel 会以
+            # "no kernel image is available" 失败，而绑定层不检查 CUDA 错误，
+            # 于是渲染输出退化为常量背景、梯度链断裂——训练看起来在跑，
+            # 实际只有 aux 分支在学，输出就是输入的平滑平均（alpha blending）。
+            if is_main_process() and not getattr(train_epoch, '_render_checked', False):
+                train_epoch._render_checked = True
+                stats = getattr(raw_model, '_debug_stats', {}) or {}
+                radii_max = stats.get('radii_max', None)
+                cap = torch.cuda.get_device_capability(device)
+                if radii_max is not None and radii_max <= 0:
+                    raise RuntimeError(
+                        f'高斯渲染通路未生效（radii_max=0）。当前 GPU: '
+                        f'{torch.cuda.get_device_name(device)} (sm_{cap[0]}{cap[1]})。'
+                        f'请确认 gsplat 扩展已针对该架构编译'
+                        f'（TORCH_CUDA_ARCH_LIST="{cap[0]}.{cap[1]}" 重新构建），'
+                        f'否则高斯渲染输出恒为常量、梯度为 0。')
+                if is_main_process():
+                    log(f'Render check OK: device={torch.cuda.get_device_name(device)} '
+                        f'sm_{cap[0]}{cap[1]} radii_max={radii_max} '
+                        f'coverage_low_frac={stats.get("coverage_low_frac", 0):.2%}')
+            # Naive double exposure of the two visible anchors: the state a
+            # ghosted output collapses toward.
+            blend_ref = 0.5 * (vis_0 + vis_N)
+            # The double exposure in the target's own space: T = max(Y_vis, Y_ir),
+            # so the no-interpolation version of T is max over the average pairs.
+            ghost_ref = None
+            if criterion.lambda_ghost > 0:
+                with torch.no_grad():
+                    vm = 0.5 * (vis_0 + vis_N)
+                    im = 0.5 * (ir_0 + ir_N)
+                    if vm.shape[-2:] != fused.shape[-2:]:
+                        vm = F.interpolate(vm, size=fused.shape[-2:],
+                                           mode='bilinear', align_corners=False)
+                        im = F.interpolate(im, size=fused.shape[-2:],
+                                           mode='bilinear', align_corners=False)
+                    ghost_ref = torch.maximum(
+                        kornia.color.rgb_to_ycbcr(vm)[:, 0:1],
+                        kornia.color.rgb_to_ycbcr(im)[:, 0:1]).clamp(0.0, 1.0)
             loss, loss_dict = criterion(fused, vis_gt, ir_gt,
                                        temporal_loss=temporal_loss,
                                        aux_outputs=aux_outputs,
-                                       aow_loss=aow_loss)
+                                       aow_loss=aow_loss,
+                                       cov_loss=cov_loss,
+                                       flow_loss=flow_loss,
+                                       fused2=fused2, vis_gt2=vis_gt2, ir_gt2=ir_gt2,
+                                       warp_pair=warp_pair,
+                                       fres_loss=flow_res_loss,
+                                       ar_pair=ar_pair,
+                                       mask_map=mask_map,
+                                       blend_ref=blend_ref,
+                                       ghost_ref=ghost_ref)
 
         # Skip step if loss is NaN/Inf or spikes too far above EMA
         cur_loss = loss.item()
@@ -434,6 +931,11 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                 'train/loss_aux_vis': loss_dict['loss_aux_vis'],
                 'train/loss_aux_ir': loss_dict['loss_aux_ir'],
                 'train/loss_aow': loss_dict['loss_aow'],
+                'train/loss_cov': loss_dict['loss_cov'],
+                'train/loss_flow': loss_dict['loss_flow'],
+                'train/loss_anti': loss_dict['loss_anti'],
+                'train/loss_wgrad': loss_dict['loss_wgrad'],
+                'train/loss_edge': loss_dict['loss_edge'],
                 'train/lr': optimizer.param_groups[0]['lr'],
             }
             log_dict.update(collapse_diagnostics(fused.detach(), vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, tau))
@@ -448,12 +950,19 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
         pbar.set_postfix(
             total=f'{loss_dict["loss_total"]:.4f}',
             int=f'{loss_dict["loss_int"]:.4f}',
+            census=f'{loss_dict["loss_census"]:.4f}',
+            ghost=f'{loss_dict["loss_ghost"]:.4f}',
             color=f'{loss_dict["loss_color"]:.4f}',
             grad=f'{loss_dict["loss_grad"]:.4f}',
+            tc=f'{loss_dict["loss_tc"]:.4f}',
             temp=f'{loss_dict["loss_temporal"]:.4f}',
             aux_v=f'{loss_dict["loss_aux_vis"]:.4f}',
             aux_i=f'{loss_dict["loss_aux_ir"]:.4f}',
             aow=f'{loss_dict["loss_aow"]:.4f}',
+            cov=f'{loss_dict["loss_cov"]:.4f}',
+            flow=f'{loss_dict["loss_flow"]:.4f}',
+            anti=f'{loss_dict["loss_anti"]:.4f}',
+            wgrad=f'{loss_dict["loss_wgrad"]:.4f}',
         )
 
     # Epoch-level averages
@@ -467,6 +976,11 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
             'epoch/loss_aux_vis': loss_components['loss_aux_vis'].item(),
             'epoch/loss_aux_ir': loss_components['loss_aux_ir'].item(),
             'epoch/loss_aow': loss_components['loss_aow'].item(),
+            'epoch/loss_cov': loss_components['loss_cov'].item(),
+            'epoch/loss_flow': loss_components['loss_flow'].item(),
+            'epoch/loss_anti': loss_components['loss_anti'].item(),
+            'epoch/loss_wgrad': loss_components['loss_wgrad'].item(),
+            'epoch/loss_edge': loss_components['loss_edge'].item(),
             'epoch/lr': optimizer.param_groups[0]['lr'],
         }
         wandb.log(epoch_metrics, step=global_step)
@@ -484,9 +998,15 @@ def validate(model, loader, criterion, device, global_step, log_images=False):
         'loss_color': Averager(),
         'loss_grad': Averager(),
         'loss_temporal': Averager(),
+        'loss_tc': Averager(),
         'loss_aux_vis': Averager(),
         'loss_aux_ir': Averager(),
         'loss_aow': Averager(),
+        'loss_edge': Averager(),
+        'loss_cov': Averager(),
+        'loss_flow': Averager(),
+        'loss_anti': Averager(),
+        'loss_wgrad': Averager(),
     }
     sample_logged = False
     diag_logged = False
@@ -500,14 +1020,34 @@ def validate(model, loader, criterion, device, global_step, log_images=False):
         ir_gt = batch['ir_gt'].to(device)
         tau = batch['tau'].to(device)
 
+        if (criterion.lambda_sel > 0 or criterion.lambda_mask > 0) and hasattr(model, 'arm_warp_pair'):
+            model.arm_warp_pair()
         fused = model(vis_0, ir_0, vis_N, ir_N, scale=(1.0, 1.0), tau=tau)
+        warp_pair = (model.get_warp_pair()
+                     if (criterion.lambda_sel > 0 or criterion.lambda_mask > 0)
+                     and hasattr(model, 'get_warp_pair') else None)
+        mask_map = (model.get_mask_map() if criterion.lambda_mask > 0
+                    and hasattr(model, 'get_mask_map') else None)
+        ar_pair = (model.get_alpha_router() if criterion.lambda_ar > 0
+                   and hasattr(model, 'get_alpha_router') else None)
         temporal_loss = model.get_temporal_regularization() if hasattr(model, 'get_temporal_regularization') else None
         aux_outputs = model.get_aux_outputs() if hasattr(model, 'get_aux_outputs') else None
         aow_loss = model.get_aow_regularization() if hasattr(model, 'get_aow_regularization') else None
+        if criterion.lambda_tc > 0 and 'tau2' in batch:
+            fused2 = model(vis_0, ir_0, vis_N, ir_N, scale=(1.0, 1.0),
+                           tau=batch['tau2'].to(device))
+            vis_gt2 = batch['vis_gt2'].to(device)
+            ir_gt2 = batch['ir_gt2'].to(device)
+        else:
+            fused2 = vis_gt2 = ir_gt2 = None
         loss, loss_dict = criterion(fused, vis_gt, ir_gt,
                        temporal_loss=temporal_loss,
                        aux_outputs=aux_outputs,
-                       aow_loss=aow_loss)
+                       aow_loss=aow_loss,
+                       fused2=fused2, vis_gt2=vis_gt2, ir_gt2=ir_gt2,
+                       warp_pair=warp_pair,
+                       ar_pair=ar_pair,
+                       mask_map=mask_map)
         loss_avg.add(loss.item())
         for k in loss_components:
             loss_components[k].add(loss_dict[k])
@@ -556,11 +1096,16 @@ def main():
     parser.add_argument('--save_dir', type=str, default='./save/gaussian_fusion',
                         help='Directory to save checkpoints')
     parser.add_argument('--resume', type=str, default=None, help='Resume from checkpoint')
+    parser.add_argument('--init_weights', type=str, default=None,
+                        help='Initialise model weights only (no optimizer state, '
+                             'epoch counter restarts at 1). Use for fine-tuning '
+                             'a new loss/head on top of an existing run.')
     parser.add_argument('--wandb_project', type=str, default='GaussianFusion',
                         help='wandb project name')
     parser.add_argument('--wandb_run', type=str, default=None, help='wandb run name')
     parser.add_argument('--wandb_offline', action='store_true', help='Run wandb offline')
     parser.add_argument('--batch_size', type=int, default=None,help='override batch size')
+    parser.add_argument('--epochs', type=int, default=None, help='override number of epochs')
     args = parser.parse_args()
 
     # Distributed setup (auto-detected via torchrun env vars)
@@ -569,7 +1114,7 @@ def main():
     # Single-GPU fallback: set CUDA_VISIBLE_DEVICES if not managed by scheduler/torchrun
     if not dist.is_initialized() and 'CUDA_VISIBLE_DEVICES' not in os.environ:
         os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu
-    device = torch.device('cuda', 0)
+    device = torch.device('cuda', local_rank if dist.is_initialized() else 0)
 
     # Load config
     with open(args.config, 'r') as f:
@@ -577,6 +1122,8 @@ def main():
 
     if args.batch_size is not None:
         config['batch_size'] = args.batch_size
+    if args.epochs is not None:
+        config['epochs'] = args.epochs
     # Create save directory (only rank 0)
     if is_main_process():
         os.makedirs(args.save_dir, exist_ok=True)
@@ -608,18 +1155,63 @@ def main():
     # Model
     model = make_model(config).to(device)
     if dist.is_initialized():
-        model = DDP(model, device_ids=[0], find_unused_parameters=False)
+        # 这个模型在一次 forward 里会反复调用同一批模块（encoder 跑 16 次：多个 tau
+        # 分支；multiscale offset 头跨层共享）。DDP 默认 reducer 每次使用都会把
+        # 参数标记一次 ready -> "Expected to mark a variable ready only once"。
+        # static_graph=True 是 PyTorch 1.12+ 为这种静态图提供的官方解法。
+        # static_graph 假设每次迭代只有一次 forward。时序一致性损失要在
+        # 同一迭代里渲染两个 tau（两次 forward + 一次 backward），会让它的
+        # 图缓存错乱，表现为协方差字典 [730,3] 的 inplace 报错。
+        # 用 DDP_STATIC_GRAPH=0 关掉；encoder 已拆分，普通 DDP 也够用。
+        _static = os.environ.get('DDP_STATIC_GRAPH', '0') == '1'
+        # broadcast_buffers 会在每次 forward 开头原地广播所有 buffer，
+        # 而 gau_dict(730x3 先验字典)正是 buffer：两次 forward 会让版本号
+        # 前进两次，第一次 forward 的 backward 就报 inplace 错误。
+        # 这些 buffer 都是确定性构造（gau_dict 固定网格、background 惰性
+        # 同法生成），且 EDSR 用 bn=False，无需广播。
+        model = DDP(model, device_ids=[local_rank], static_graph=_static,
+                    broadcast_buffers=False)
+        if is_main_process():
+            log(f'DDP static_graph={_static}')
     n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if is_main_process():
         log(f'Model parameters: {n_params:,}')
 
     # Optimizer & Scheduler
     lr = config.get('lr', 1e-4)
-    optimizer = Adam(
-        filter(lambda p: p.requires_grad, model.parameters()),
-        lr=lr,
-        weight_decay=config.get('weight_decay', 0)
-    )
+    # Zero-initialised heads start at the identity/no-decision point, so they
+    # must travel a long way in parameter space (logit ~3 for alpha 0.05).
+    # Adam moves ~lr per step, which makes the backbone lr (2e-5, tuned for
+    # fine-tuning) two orders of magnitude too small: run_ar_v1 measured
+    # a_std=0.0748 against a target that wants 72% extremes. Give them their
+    # own group instead of raising the lr for everything.
+    # conv_opacity: 每高斯不透明度头（渲染期权重）——它决定'一个像素听哪个高斯'，
+    # 是本项目唯一能绕开'光流/选边'两条死路直接治边界半透明的机制。
+    # 'ifnet' starts from random weights (6.8M params) while everything else is
+    # warm-started, so it needs to travel much further per step than lr=3e-5.
+    HEAD_PREFIXES = ('ar_head', 'conv_opacity', 'conv_depth', 'mask_head',
+                     'mask_refine', 'ifnet',
+                     # The render heads produce the image itself once the
+                     # output is anchored on the Gaussian render, and they
+                     # have never been supervised for that.
+                     'conv_color', 'res_head')
+    head_params, head_ids = [], set()
+    for n, p in model.named_parameters():
+        if any(n.startswith(pre) or n.startswith('module.' + pre)
+               for pre in HEAD_PREFIXES):
+            head_params.append(p)
+            head_ids.add(id(p))
+    base_params = [p for p in model.parameters()
+                   if p.requires_grad and id(p) not in head_ids]
+    head_lr = float(config.get('head_lr', lr))
+    wd = config.get('weight_decay', 0)
+    optimizer = Adam([
+        {'params': base_params, 'lr': lr, 'weight_decay': wd},
+        {'params': head_params, 'lr': head_lr, 'weight_decay': 0.0},
+    ], lr=lr)
+    if is_main_process():
+        log(f'optimizer: {len(base_params)} base params @lr={lr:g}, '
+            f'{len(head_params)} head params @lr={head_lr:g}')
     total_epochs = config.get('epochs', 100)
     warmup_epochs = config.get('warmup_epochs', 5)
     warmup_scheduler = LambdaLR(optimizer, lr_lambda=lambda ep: min(1.0, (ep + 1) / max(1, warmup_epochs)))
@@ -630,22 +1222,60 @@ def main():
     # Loss
     criterion = FusionLoss(
         lambda_int=config.get('lambda_int', config.get('lambda_l1', 1.0)),
+        lambda_lap=config.get('lambda_lap', 0.0),
         lambda_color=config.get('lambda_color', 1.0),
         lambda_grad=config.get('lambda_grad', 5.0),
         lambda_temporal=config.get('lambda_temporal', 0.0),
         lambda_aux_vis=config.get('lambda_aux_vis', 0.0),
         lambda_aux_ir=config.get('lambda_aux_ir', 0.0),
         lambda_aow=config.get('lambda_aow', 0.0),
+        lambda_edge=config.get('lambda_edge', 0.0),
+        lambda_tc=config.get('lambda_tc', 0.0),
+        lambda_cov=config.get('lambda_cov', 0.0),
+        lambda_flow=config.get('lambda_flow', 0.0),
+        edge_gamma=config.get('edge_gamma', 1.0),
+        lambda_anti=config.get('lambda_anti', 0.0),
+        lambda_wgrad=config.get('lambda_wgrad', 0.0),
+        lambda_sel=config.get('lambda_sel', 0.0),
+        lambda_fres=config.get('lambda_fres', 0.0),
+        lambda_ar=config.get('lambda_ar', 0.0),
+        lambda_mask=config.get('lambda_mask', 0.0),
+        mask_tau=config.get('mask_tau', 0.01),
+        lambda_bin=config.get('lambda_bin', 0.0),
+        lambda_tvm=config.get('lambda_tvm', 0.0),
+        lambda_census=config.get('lambda_census', 0.0),
+        lambda_ghost=config.get('lambda_ghost', 0.0),
+        lambda_ssim=config.get('lambda_ssim', 0.0),
     )
     if is_main_process():
         log('Loss weights: '
             f'lambda_int={criterion.lambda_int}, '
             f'lambda_color={criterion.lambda_color}, '
             f'lambda_grad={criterion.lambda_grad}, '
+            f'lambda_ssim={criterion.lambda_ssim}, '
             f'lambda_temporal={criterion.lambda_temporal}, '
             f'lambda_aux_vis={criterion.lambda_aux_vis}, '
             f'lambda_aux_ir={criterion.lambda_aux_ir}, '
-            f'lambda_aow={criterion.lambda_aow}')
+            f'lambda_aow={criterion.lambda_aow}, '
+            f'lambda_cov={criterion.lambda_cov}, '
+            f'lambda_flow={criterion.lambda_flow}, '
+            f'lambda_ar={criterion.lambda_ar}, '
+            f'lambda_tc={criterion.lambda_tc}')
+
+    # Warm start: weights only, epoch counter and LR schedule stay fresh.
+    if args.init_weights:
+        ck_init = torch.load(args.init_weights, map_location=device)
+        raw_model_init = model.module if dist.is_initialized() else model
+        sd_init = ck_init['model'] if isinstance(ck_init, dict) and 'model' in ck_init else ck_init
+        sd_init = {k[7:] if k.startswith('module.') else k: v
+                   for k, v in sd_init.items()}
+        incompat = raw_model_init.load_state_dict(sd_init, strict=False)
+        if is_main_process():
+            log(f'Warm start from {args.init_weights}')
+            if incompat.missing_keys:
+                log(f'  randomly initialised: {incompat.missing_keys}')
+            if incompat.unexpected_keys:
+                log(f'  ignored keys: {len(incompat.unexpected_keys)}')
 
     # Resume
     start_epoch = 1

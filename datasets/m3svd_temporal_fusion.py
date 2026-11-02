@@ -323,6 +323,11 @@ class M3SVDTemporalFusion(Dataset):
         # Random intermediate frame
         k = random.randint(1, N - 1)
         tau = k / N
+        # Neighbouring instant for the temporal-consistency loss. k2 also maps
+        # to a REAL ground-truth frame, so the temporal difference target is
+        # measured, not fabricated.
+        k2 = k + 1 if k + 1 <= N - 1 else k - 1
+        tau2 = k2 / N
 
         # Random spatial scale
         scale_h = random.uniform(self.scale_min, self.scale_max)
@@ -335,14 +340,16 @@ class M3SVDTemporalFusion(Dataset):
         ir_N = self._load_frame(self.ir_modality, video_id, i + N)
         vis_gt = self._load_frame(self.vis_modality, video_id, i + k)
         ir_gt = self._load_frame(self.ir_modality, video_id, i + k)
+        vis_gt2 = self._load_frame(self.vis_modality, video_id, i + k2)
+        ir_gt2 = self._load_frame(self.ir_modality, video_id, i + k2)
 
         # Spatial sampling at GT resolution (same window for all frames).
         # Biased towards moving content: a uniformly random 224x224 window on
         # 480x640 frames covers only ~16% of the scene, while fewer than 3% of
         # pixels move, so uniform cropping lands on static background most of
         # the time and the model rarely sees the large motion it is judged on.
-        vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt = self._spatial_sample(
-            [vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt]
+        vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2 = self._spatial_sample(
+            [vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2]
         )
 
         # Downsample anchor inputs by scale factor to create LR inputs
@@ -357,8 +364,8 @@ class M3SVDTemporalFusion(Dataset):
 
         # Augmentation
         if self.augment:
-            vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt = self._augment(
-                vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt
+            vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2 = self._augment(
+                vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2
             )
 
         return {
@@ -368,7 +375,10 @@ class M3SVDTemporalFusion(Dataset):
             'ir_anchor1': ir_N,
             'vis_gt': vis_gt,
             'ir_gt': ir_gt,
+            'vis_gt2': vis_gt2,
+            'ir_gt2': ir_gt2,
             'tau': torch.tensor(tau, dtype=torch.float32),
+            'tau2': torch.tensor(tau2, dtype=torch.float32),
             'scale': torch.tensor([scale_h, scale_w], dtype=torch.float32),
             'video_id': video_id,
             'frame_info': f"{i},{i+N},{i+k},{N}",

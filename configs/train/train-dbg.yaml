@@ -54,3 +54,4 @@ lambda_temporal: 0.0
 lambda_aux_vis: 0.0
 lambda_aux_ir: 0.0
 lambda_aow: 0.01
+lambda_tc: 1.0

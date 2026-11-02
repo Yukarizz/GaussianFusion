@@ -1,0 +1,106 @@
+# Round 23: pretrained RIFE-4.9 flow (frozen) in place of SpyNet.
+# RIFE reproduced 27.10 dB / 0.0981 LPIPS / ghost 0.430 on the 12 clean
+# large-motion windows vs our 23.26 / 0.2388 / 0.647 -- the gap is the flow.
+seed: 42
+model:
+  name: gaussian-fusion
+  args:
+    encoder_spec:
+      name: edsr-baseline
+      args:
+        n_resblocks: 8
+        n_feats: 48
+        res_scale: 1
+        scale:
+        - 1
+        no_upsampling: true
+        n_colors: 48
+        rgb_range: 1
+        pretrained_path: null
+    flow_model: spynet
+    searaft_pretrained: /root/autodl-tmp/GaussianFusion/models/weights/Tartan-C-T-TSKH-spring540x960-S.pth
+    spynet_pretrained: sintel-final
+    n_feats: 48
+    freeze_spynet: true
+    occ_threshold: 5.0
+    gaussian_render_mode: motion
+    motion_force_dense: false
+    motion_dense_mode: none
+    full_res_color: false
+    flow_driven_xyz: false
+    occ_fusion: true
+    occ_gamma: 4.0
+    occ_gamma_flow_ref: 10.0
+    motion_window_gain: 4.0
+    motion_window_max: 5
+    motion_window_flow_ref: 20.0
+    aow_penalty: motion_hinge
+    aow_window_cap: 10.0
+    residual_flow: true
+    residual_flow_hidden: 64
+    residual_flow_max: 32.0
+    flow_sup_motion_gain: 2.0
+    flow_sup_motion_ref: 6.0
+    multiscale_offset: true
+    multiscale_offset_levels: 5
+    multiscale_offset_specialized: 2
+    multiscale_offset_hidden: 64
+    multiscale_offset_convs: 3
+    multiscale_offset_max: 16.0
+    multiscale_offset_clamp: soft
+    cov_temperature: 0.0
+    cra_temperature: 0.0
+    color_shift: 0.0
+    min_std_base: 0.5
+    warp_inject: false
+    warp_residual: true
+    flow_src: rife
+    rife_onnx: /home/zeyang/vfi/rife49.onnx
+    rife_scale: 0.5
+    flow_per_modality: true
+    ir_mid_warp_blend: 1.0
+train_dataset:
+  name: m3svd-temporal-fusion
+  args:
+    root_path: ./data/M3SVD
+    split: train
+    vis_modality: visible_Enhance
+    ir_modality: infrared_Enhance
+    n_min: 8
+    n_max: 8
+    scale_min: 1.0
+    scale_max: 1.0
+    patch_size: 224
+    augment: true
+    crop_strategy: hybrid
+    motion_crop_prob: 0.8
+    resize_crop_prob: 0.0
+    motion_crop_gamma: 32.0
+    motion_crop_downscale: 8
+batch_size: 8
+num_workers: 8
+epochs: 3
+warmup_epochs: 1
+lr: 3.0e-05
+weight_decay: 0
+use_amp: true
+save_every: 1
+val_every: 2
+lambda_int: 1.0
+lambda_lap: 1.0
+lambda_color: 1.0
+lambda_grad: 2.0
+lambda_temporal: 0.0
+lambda_aux_vis: 1.0
+lambda_aux_ir: 1.0
+lambda_aow: 0
+lambda_edge: 0.0
+lambda_tc: 5.0
+lambda_cov: 0.0
+lambda_flow: 0.0
+lambda_wgrad: 2.0
+lambda_sel: 0.0
+lambda_fres: 0.0
+lambda_anti: 0.0
+edge_gamma: 1.0
+name: m3svd-rife
