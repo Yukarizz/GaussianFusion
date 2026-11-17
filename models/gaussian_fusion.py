@@ -677,7 +677,29 @@ class GaussianFusion(nn.Module):
         # exact identity, so step 0 is untouched.  Only created when the tri
         # module exists, otherwise DDP would report an unused parameter on the
         # baseline runs, which do not have one.
-        self.focus_gate = nn.Parameter(torch.zeros(1)) if self.tri_module else None
+        # g starts OPEN while the projection is zero-initialised.  Both zero
+        # would be a deadlock: the branch output is zero, so neither the
+        # projection nor the gate receives gradient, and nothing ever moves.
+        # With g = 1 and a zero last conv, the output is still exactly zero
+        # (floor preserved) but the projection now sees g * hint * input, i.e.
+        # a real gradient, and the gate picks up signal on the first step after.
+        self.focus_gate = nn.Parameter(torch.ones(1)) if self.tri_module else None
+        # The hint has to ADD information, not rescale what is already there.
+        # A per-pixel gain is a diagonal map: the next convolution can invert it,
+        # so it cannot create content -- measured, g = 1 with a multiplicative
+        # boost moved the full-set PSNR by +0.009 dB.  What the oracle measured
+        # (+0.289 dB) was detail that is absent and can be borrowed, so the hint
+        # gates an additive, learned re-mix of the two modalities' features.
+        self.hint_proj = None
+        if self.tri_module:
+            nf = int(tri_ch)
+            def _mk():
+                m = nn.Sequential(nn.Conv2d(2 * nf, nf, 1), nn.SiLU(),
+                                  nn.Conv2d(nf, nf, 1, bias=False))
+                nn.init.zeros_(m[-1].weight)
+                return m
+            # one for each direction: mine is degraded -> re-mix from the other
+            self.hint_proj = nn.ModuleDict({'vis': _mk(), 'ir': _mk()})
         self._tri_focus = None
         if self.tri_module:
             self.tri = TriModalTemporal(ch=int(tri_ch), **self._tri_args)
@@ -1982,17 +2004,23 @@ class GaussianFusion(nn.Module):
         # features: where this modality's own motion cannot be estimated, the
         # other one says where to look, and its features get boosted there so
         # the fusion head actually reads them.  Gate starts at 0.
-        if self.tri_module and self._tri_focus is not None and self.focus_gate is not None:
-            f_vis = self._tri_focus['vis']      # visible flow dead -> boost IR
-            f_ir = self._tri_focus['ir']        # mirrored case
+        if self.tri_module and self._tri_focus is not None and self.hint_proj is not None:
             g = self.focus_gate.to(feat_ir_0.dtype)
             hw = feat_ir_0.shape[-2:]
-            f_vis = F.interpolate(f_vis, size=hw, mode='bilinear', align_corners=False)
-            f_ir = F.interpolate(f_ir, size=hw, mode='bilinear', align_corners=False)
-            feat_ir_0 = feat_ir_0 * (1.0 + g * f_vis)
-            feat_ir_N = feat_ir_N * (1.0 + g * f_vis)
-            feat_vis_0 = feat_vis_0 * (1.0 + g * f_ir)
-            feat_vis_N = feat_vis_N * (1.0 + g * f_ir)
+            hv = F.interpolate(self._tri_focus['vis'], size=hw, mode='bilinear',
+                               align_corners=False)
+            hi = F.interpolate(self._tri_focus['ir'], size=hw, mode='bilinear',
+                               align_corners=False)
+            # deltas are computed from the unmodified pair, then applied, so the
+            # two directions cannot read each other's update
+            dv0 = self.hint_proj['vis'](torch.cat([feat_vis_0, feat_ir_0], dim=1))
+            dvN = self.hint_proj['vis'](torch.cat([feat_vis_N, feat_ir_N], dim=1))
+            di0 = self.hint_proj['ir'](torch.cat([feat_ir_0, feat_vis_0], dim=1))
+            diN = self.hint_proj['ir'](torch.cat([feat_ir_N, feat_vis_N], dim=1))
+            feat_vis_0 = feat_vis_0 + g * hv * dv0
+            feat_vis_N = feat_vis_N + g * hv * dvN
+            feat_ir_0 = feat_ir_0 + g * hi * di0
+            feat_ir_N = feat_ir_N + g * hi * diN
 
         feat_fused_0 = self.fusion(feat_vis_0, feat_ir_0)   # F_0
         feat_fused_N = self.fusion(feat_vis_N, feat_ir_N)   # F_N

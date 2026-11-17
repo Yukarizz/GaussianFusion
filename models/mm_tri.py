@@ -388,6 +388,19 @@ class BidirEvidenceCorrector(nn.Module):
             m_i = m_i / (m_i.amax(dim=(2, 3), keepdim=True) + 1e-6)
             focus_vis = (1.0 - e_vis_all) * m_i * e_ir_all
             focus_ir = (1.0 - e_ir_all) * m_v * e_vis_all
+
+            # Scale, not decoration.  Raw, these maps average 0.010: multiplying
+            # a feature map by (1 + g*0.01) is a 1% perturbation, so dL/dg came
+            # out at 6e-6 and the gate would move by 4e-6 over a full run -- the
+            # same starvation that made v1's first epoch a no-op.  Normalising
+            # to the map's own 95th percentile makes g a readable gain: g = 1
+            # means "double the other modality's features at the hint's peak".
+            def _norm(z):
+                q = torch.quantile(z.flatten().float(), 0.95).clamp(min=1e-6)
+                return torch.clamp(z / q, 0.0, 2.0).to(z.dtype)
+
+            focus_vis = _norm(focus_vis)
+            focus_ir = _norm(focus_ir)
             blind = 1.0 - torch.maximum(e_vis_all, e_ir_all)
 
             def _up(z):
