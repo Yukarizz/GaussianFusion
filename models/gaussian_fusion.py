@@ -366,7 +366,7 @@ class GaussianFusion(nn.Module):
             unc_route=False,
             max_correct=False,
             tri_module=False, tri_layers=4, tri_hidden=32,
-            tri_max_delta=2.0, tri_max_du=1.5,
+            tri_max_delta=2.0, tri_max_du=1.5, tri_ch=48,
             alpha_router=False,
             mask_router=False,
             warp_blend=False, warp_blend_init=0.25,
@@ -657,13 +657,22 @@ class GaussianFusion(nn.Module):
         # being estimated -- the flow field, the tau-generators, and the layer
         # stack -- which is the part of the problem that is specific to doing
         # fusion and interpolation at the same time.
-        # Built lazily in forward once the encoder's channel count is known, so
-        # no config has to repeat n_feats.
+        # Built HERE, not in the first forward.  train.py constructs the
+        # optimizer by walking model.parameters() before any forward runs, so a
+        # lazily built submodule is simply absent from the optimizer: every
+        # parameter stays exactly at its initial value and the module is a very
+        # expensive identity.  That is not hypothetical -- it silently cost one
+        # epoch, and it is invisible in the loss curve because the floor still
+        # holds.  tri_ch must therefore be the encoder's channel count
+        # (n_feats / 2 for the vis+ir branch); it is asserted at the first
+        # forward rather than silently patched.
         self.tri_module = bool(tri_module)
         self._tri_args = dict(layers=int(tri_layers), hidden=int(tri_hidden),
                               max_delta=float(tri_max_delta),
                               max_du=float(tri_max_du))
         self.tri = None
+        if self.tri_module:
+            self.tri = TriModalTemporal(ch=int(tri_ch), **self._tri_args)
         self._tri_T = None
         self._tri_du = None
         self._tri_med = None
@@ -1928,9 +1937,15 @@ class GaussianFusion(nn.Module):
                 self.tri = TriModalTemporal(
                     ch=int(feat_vis_0.shape[1]), **self._tri_args)
                 self.tri = self.tri.to(feat_vis_0.device)
-                print('[tri] built: ch=%d layers=%d hidden=%d' % (
+                print('[tri] built lazily: ch=%d layers=%d hidden=%d' % (
                     feat_vis_0.shape[1], self._tri_args['layers'],
                     self._tri_args['hidden']))
+            elif int(feat_vis_0.shape[1]) != self.tri.ch:
+                raise RuntimeError(
+                    'tri was built for %d encoder channels but got %d; set '
+                    'tri_ch in the config (its parameters are already in the '
+                    'optimizer, so silently rebuilding would orphan them)'
+                    % (self.tri.ch, int(feat_vis_0.shape[1])))
             flow_01, flow_10, self._tri_med = self.tri.correct_flow(
                 vis_0, vis_N, ir_0, ir_N, flow_01, flow_10,
                 ir_flow_01, ir_flow_10, tau)

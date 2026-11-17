@@ -150,7 +150,13 @@ class BidirFlowCorrector(nn.Module):
             nn.Conv2d(hidden, 2, 3, padding=1))
         nn.init.zeros_(self.trunk[-1].weight)
         nn.init.zeros_(self.trunk[-1].bias)
-        self.gate = nn.Parameter(torch.zeros(1))
+        # The gate starts OPEN, not closed.  df is already exactly zero at init
+        # because the last conv is zero, so the floor does not need the gate --
+        # and a zero gate makes it permanent: dL/d(trunk) is multiplied by the
+        # gate, so with gate = 0 the correction can never learn to leave zero.
+        # (Measured: one full epoch with the closed gate moved every module
+        # parameter by exactly 0.0.)
+        self.gate = nn.Parameter(torch.ones(1))
 
     def certificates(self, u01, u10, i01, e_vis, e_ir):
         r0 = (u01 + flow_warp(u10, u01)).norm(dim=1, keepdim=True)
@@ -247,11 +253,13 @@ class DualGeodesicTemporal(nn.Module):
         self.od_head = nn.Sequential(
             nn.Conv2d(ch, hidden, 3, padding=1), nn.ReLU(inplace=True),
             nn.Conv2d(hidden, 1, 3, padding=1))
-        # bias -2 -> od ~ 0.13 -> T ~ 0.88 at init, i.e. a mostly transparent
-        # medium. Starting from od = 0 would make the initial transmittance
-        # exactly 1 and the medium layer invisible, which hides a sign error.
+        # od is a hinge (see forward), zero-initialised: at step 0 od = 0
+        # exactly and T = 1 exactly, i.e. the model claims no medium at all.
+        # A bias of -2 with a softplus would assert 12% haze on every pixel
+        # before seeing data, and a bias of -7 would put the derivative at 9e-4
+        # and freeze od there -- the same closed-gate trap as elsewhere.
         nn.init.zeros_(self.od_head[-1].weight)
-        nn.init.constant_(self.od_head[-1].bias, -2.0)
+        nn.init.zeros_(self.od_head[-1].bias)
         self.acc_head = nn.Sequential(
             nn.Conv2d(2 * ch, hidden, 3, padding=1), nn.ReLU(inplace=True),
             nn.Conv2d(hidden, 2, 3, padding=1))
@@ -261,8 +269,10 @@ class DualGeodesicTemporal(nn.Module):
         self.smooth = nn.Parameter(torch.zeros(1))
 
     def forward(self, F0, FN, tau, prev_od=None):
-        od0 = F.softplus(self.od_head(F0))
-        odN = F.softplus(self.od_head(FN))
+        # Hinge rather than softplus, for the same reason the opacity is a
+        # hinge: exactly 0 forward, derivative 1 at 0.  od >= 0 keeps T <= 1.
+        od0 = self.od_head(F0).clamp(0.0, 8.0)
+        odN = self.od_head(FN).clamp(0.0, 8.0)
         t = tau.reshape(-1, 1, 1, 1).to(od0.dtype)
         od = (1.0 - t) * od0 + t * odN
 
@@ -274,8 +284,15 @@ class DualGeodesicTemporal(nn.Module):
             # bias the depth towards whatever the filter last saw, because the
             # mean of exponentials is not the exponential of the mean.
             od = od + self.smooth * (prev_od - od)
+        else:
+            # The recurrence has to keep its parameter INSIDE the graph even
+            # when no previous frame is supplied.  A Parameter that never
+            # appears in the graph is reported by DDP as an unused parameter
+            # and aborts the run on the second iteration -- which is exactly
+            # what happened.  Multiplying by a zero tensor keeps the node.
+            od = od + self.smooth * torch.zeros_like(od)
 
-        T = torch.exp(-od.clamp(0.0, 8.0))
+        T = torch.exp(-od)
         du = (torch.tanh(self.acc_head(torch.cat([F0, FN], dim=1)))
               * self.max_du * 4.0 * t * (1.0 - t))
         return T, du, od
@@ -310,7 +327,10 @@ class TemporalReference(nn.Module):
         nn.init.zeros_(self.tau_mlp[-1].bias)
         nn.init.zeros_(self.ref_mlp[-1].weight)
         nn.init.zeros_(self.ref_mlp[-1].bias)
-        self.gate = nn.Parameter(torch.zeros(1))
+        # Open from the start, same reason as BFEC: gamma and beta are zero, so
+        # the modulation is the identity regardless, and a closed gate would
+        # starve the very layers that produce them.
+        self.gate = nn.Parameter(torch.ones(1))
 
     def forward(self, x, F0, FN, tau, prev=None):
         g0 = F0.mean(dim=(2, 3))
@@ -372,15 +392,11 @@ class LayeredBimodalFusion(nn.Module):
         self.head = nn.Conv2d(hidden, self.K * 4, 1)
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
-        # alpha logit starts at -4 (a ~ 0.018): the stack begins EMPTY and has
-        # to be filled by the loss. Starting at 0.5 would make the composite a
-        # half-transparent mess at step 0 and every subsequent measurement
-        # would be about that mess rather than about the layers.
-        # channel layout is [K, 4] flattened, so the alpha logit of layer k
-        # sits at 4*k -- not at k.
-        with torch.no_grad():
-            self.head.bias[0::4].fill_(-5.0)
-        self.gate = nn.Parameter(torch.zeros(1))
+        # Every layer starts with EXACTLY zero opacity -- see the hinge in
+        # forward -- so the stack starts empty and its depth order is free to
+        # sort itself out later.  No bias is added: a logit of -5 would start
+        # every layer at 0.7% opacity, which is a claim nobody measured.
+        self.gate = nn.Parameter(torch.ones(1))
 
     def forward(self, w0, wn, i0, inn, F0, FN, tau, T, med, base,
                 prev=None, prev_F=None):
@@ -410,7 +426,14 @@ class LayeredBimodalFusion(nn.Module):
                                 align_corners=False)
 
         p = p.view(p.shape[0], self.K, 4, *hw)
-        alpha = torch.sigmoid(p[:, :, 0])
+        # Hinge, not sigmoid.  A zero-initialised logit under a sigmoid sits at
+        # 0.5, and a strongly negative one sits at ~0 with a vanishing
+        # derivative; the hinge is exactly 0 in the forward pass AND has
+        # derivative 1 there, so the stack is empty at step 0 and can still
+        # open at step 1.  The cost is the usual dead-unit risk on the negative
+        # side, which is acceptable for an opacity: "this layer does not cover
+        # this pixel" is a valid answer that needs no gradient.
+        alpha = p[:, :, 0].clamp(0.0, 1.0)
         depth = p[:, :, 1]
         src = p[:, :, 2:4]
 
@@ -434,10 +457,13 @@ class LayeredBimodalFusion(nn.Module):
 
         order = torch.argsort(depth.detach(), dim=1)              # near -> far
         out = torch.zeros_like(C[:, 0])
-        Tacc = torch.ones_like(alpha[:, 0])
+        # Opacity keeps its channel axis.  [B,H,W] * [B,3,H,W] broadcasts as
+        # [1,B,H,W] * [B,3,H,W] and only survives when B == 1, which is exactly
+        # what the single-sample checks did -- the crash belongs to the batch.
+        Tacc = torch.ones_like(alpha[:, :1])
         for i in range(self.K):
             k = order[:, i]
-            a = _take(alpha, k)
+            a = _take(alpha, k).unsqueeze(1)
             out = out + Tacc * a * _take(C, k)
             Tacc = Tacc * (1.0 - a)
         # Whatever the stack does not explain falls through to the baseline's
@@ -487,6 +513,9 @@ class TriModalTemporal(nn.Module):
     def __init__(self, ch: int = 48, layers: int = 4, hidden: int = 32,
                  max_delta: float = 2.0, max_du: float = 1.5, ds: int = 2):
         super().__init__()
+        # kept so the parent can check, at the first forward, that the module
+        # was built for the encoder it is actually being fed.
+        self.ch = int(ch)
         self.bfec = BidirFlowCorrector(hidden=hidden, max_delta=max_delta, ds=ds)
         self.tsm = DualGeodesicTemporal(ch=ch, hidden=hidden, max_du=max_du)
         self.bff = LayeredBimodalFusion(ch=ch, layers=layers, hidden=hidden,

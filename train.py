@@ -1331,7 +1331,15 @@ def main():
         # 前进两次，第一次 forward 的 backward 就报 inplace 错误。
         # 这些 buffer 都是确定性构造（gau_dict 固定网格、background 惰性
         # 同法生成），且 EDSR 用 bn=False，无需广播。
+        # The tri module (models/mm_tri.py) has parameters whose gradient
+        # is exactly zero at step 0, and torch reports a zero gradient as an
+        # UNUSED parameter -- which plain DDP treats as a programming error
+        # and aborts on the second iteration.  Detection costs a few percent
+        # and is the correct setting here; it is env-switched so the
+        # baseline runs keep their old behaviour.
+        _find_unused = os.environ.get('DDP_FIND_UNUSED', '0') == '1'
         model = DDP(model, device_ids=[local_rank], static_graph=_static,
+                    find_unused_parameters=_find_unused,
                     broadcast_buffers=False)
         if is_main_process():
             log(f'DDP static_graph={_static}')
