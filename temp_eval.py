@@ -64,7 +64,8 @@ def psnr(a, b):
     return 10.0 * np.log10(1.0 / max(float(((a - b) ** 2).mean()), 1e-12))
 
 
-m = load_model(ckpt, 'configs/train/train-m3svd-tri.yaml', dev).eval()
+CFG = os.environ.get('CFG', 'configs/train/train-m3svd-tri.yaml')
+m = load_model(ckpt, CFG, dev).eval()
 taus = [k / GAP for k in range(1, GAP)]
 print('ckpt %s   gap %d   tau grid %s' % (ckpt, GAP, np.round(taus, 3)))
 

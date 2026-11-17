@@ -51,7 +51,9 @@ def norm01(x):
     return (x - x.amin()) / (x.amax() - x.amin() + 1e-8)
 
 
-m = load_model('save/run_tri/epoch_3.pth', 'configs/train/train-m3svd-tri-v2.yaml', dev).eval()
+CKPT = os.environ.get('CKPT', 'save/run_tri/epoch_3.pth')
+CFG = os.environ.get('CFG', 'configs/train/train-m3svd-tri-v2.yaml')
+m = load_model(CKPT, CFG, dev).eval()
 ALPHAS = [0.0, 0.25, 0.5, 1.0, 1.5]
 rows = []
 for s in sorted(os.listdir(os.path.join(D, 'visible_Enhance'))):
