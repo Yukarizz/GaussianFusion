@@ -359,6 +359,7 @@ class GaussianFusion(nn.Module):
             warp_inject=False,
             warp_residual=False,
             base_fuse='maxy',
+            max_correct=False,
             alpha_router=False,
             mask_router=False,
             warp_blend=False, warp_blend_init=0.25,
@@ -606,6 +607,28 @@ class GaussianFusion(nn.Module):
         #   'maxy' : max-Y(mean(vis), mean(ir))  -- legacy, lifts luma with IR
         #   'mean' : mean(vis)                   -- the naive baseline itself
         self.base_fuse = str(base_fuse)
+        # Learned correction of the max-Y rule.
+        # Measured on 60 pairs (diag_softmax.py): hard max beats every fixed
+        # softening by 0.05..12 dB, and a per-pixel oracle weight is worth
+        # +2.43 dB beating it on 60/60 pairs, but no closed-form signal
+        # predicts that weight (|Spearman| < 0.07 for cross-anchor
+        # disagreement, flow disagreement and loop closure).  So learn it.
+        #   y = max(Yv, Yi) - 0.5 * c * |Yv - Yi|,   c in (0, 1)
+        # c -> 0 is the hard max bit-exactly (floor preserved), c -> 1 is the
+        # mean.  The head sees both modalities plus the cross-anchor
+        # disagreement u, i.e. the temporal signal a still frame cannot carry.
+        self.max_correct = bool(max_correct)
+        if self.max_correct:
+            self.maxcorr_head = nn.Sequential(
+                nn.Conv2d(5, 32, 3, padding=1), nn.ReLU(inplace=True),
+                nn.Conv2d(32, 1, 3, padding=1))
+            nn.init.zeros_(self.maxcorr_head[-1].weight)
+            nn.init.zeros_(self.maxcorr_head[-1].bias)
+            # Scalar gate, exactly 0 at init -> c = 0 -> out is the hard max
+            # bit-exactly, so the baseline floor survives step 0 unchanged.
+            # Its gradient is sigmoid(head) != 0, so it starts moving at once
+            # and drags the head with it.
+            self.maxcorr_head_gate = nn.Parameter(torch.zeros(1))
         # 1/k resolution residual (see patch_r43.py). 0/1 disables.
         self.res_bandlimit = int(res_bandlimit)
         # RIFE-style interpolator. See models/ifnet_rife.py: it regresses the
@@ -1694,6 +1717,24 @@ class GaussianFusion(nn.Module):
                           y + 1.773 * vcb], dim=1).clamp(0.0, 1.0)
 
     @staticmethod
+    def _maxy_fuse_corrected(v, i, c):
+        """max-Y fusion with a learned pull toward the mean.
+
+        c is [B,1,H,W] in (0,1); c=0 reproduces _maxy_fuse exactly.
+        """
+        def _rgb2ycc(x):
+            r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+            y = 0.299 * r + 0.587 * g + 0.114 * b
+            return y, (b - y) * 0.565, (r - y) * 0.713
+
+        vy, vcb, vcr = _rgb2ycc(v)
+        iy, _, _ = _rgb2ycc(i)
+        y = torch.max(vy, iy) - 0.5 * c * (vy - iy).abs()
+        return torch.cat([y + 1.403 * vcr,
+                          y - 0.344 * vcb - 0.714 * vcr,
+                          y + 1.773 * vcb], dim=1).clamp(0.0, 1.0)
+
+    @staticmethod
     def _swap_chroma(a, b):
         """Keep the luminance of `a`, take CbCr from `b` (same BT.601 rule as
         _maxy_fuse, so the two are interchangeable)."""
@@ -2124,7 +2165,22 @@ class GaussianFusion(nn.Module):
                 wi = 0.5 * (i0 + inn)
                 # 'mean' anchors on the visible warp mean only, which is the
                 # naive baseline; see patch_basefuse.py for the 8.3 dB gap.
-                base = wv if self.base_fuse == 'mean' else self._maxy_fuse(wv, wi)
+                if self.max_correct:
+                    vy, iy = self._luma(wv), self._luma(wi)
+                    d = vy - iy
+                    u = (self._luma(w0) - self._luma(wn)).abs()
+                    if u.shape[-2:] != vy.shape[-2:]:
+                        u = F.interpolate(u, size=vy.shape[-2:], mode='bilinear',
+                                          align_corners=False)
+                        d = vy - iy
+                    c = (torch.sigmoid(self.maxcorr_head(
+                        torch.cat([vy, iy, d, d.abs(), u], dim=1)))
+                        * self.maxcorr_head_gate)
+                    base = self._maxy_fuse_corrected(wv, wi, c)
+                    self._temporal_stats['maxcorr_mean'] = c.mean().item()
+                else:
+                    base = (wv if self.base_fuse == 'mean'
+                            else self._maxy_fuse(wv, wi))
             self._warp_base = base
             if self._warp_pair_armed:
                 # Y-space fused candidates: each endpoint warp passed through

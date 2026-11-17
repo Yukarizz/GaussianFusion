@@ -1356,7 +1356,9 @@ def main():
                      # The render heads produce the image itself once the
                      # output is anchored on the Gaussian render, and they
                      # have never been supervised for that.
-                     'conv_color', 'res_head')
+                     'conv_color', 'res_head',
+                     # the max-Y correction head and its zero gate
+                     'maxcorr_head')
     head_params, head_ids = [], set()
     for n, p in model.named_parameters():
         if any(n.startswith(pre) or n.startswith('module.' + pre)
