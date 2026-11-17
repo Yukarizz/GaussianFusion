@@ -89,6 +89,8 @@ def main():
     ap.add_argument('--out', required=True)
     ap.add_argument('--cfg', default='configs/train/train-m3svd-gauss.yaml')
     ap.add_argument('--cfg_reg', default='configs/train/train-m3svd-rife.yaml')
+    ap.add_argument('--yhf', action='store_true',
+                    help='third panel = same gauss ckpt with y_hard_fuse on')
     ap.add_argument('--ckpt_gauss', default='save/run_gauss_v1/best.pth')
     ap.add_argument('--ckpt_reg', default='save/run_reg_v1/best.pth')
     a = ap.parse_args()
@@ -101,10 +103,11 @@ def main():
     print('gauss ckpt missing', len(r.missing_keys), r.missing_keys[:3])
     m.eval()
     cfgr = yaml.safe_load(open(a.cfg_reg))
-    mr = models.make(cfgr['model']).to(dev)
-    rr = mr.load_state_dict(load_sd(a.ckpt_reg), strict=False)
-    print('reg ckpt missing', len(rr.missing_keys), rr.missing_keys[:3])
-    mr.eval()
+    mr = None if a.yhf else models.make(cfgr['model']).to(dev)
+    if mr is not None:
+        rr = mr.load_state_dict(load_sd(a.ckpt_reg), strict=False)
+        print('reg ckpt missing', len(rr.missing_keys), rr.missing_keys[:3])
+        mr.eval()
 
     ld = lambda p: to_t(Image.open(p).convert('RGB')).unsqueeze(0).to(dev)
     vf = sorted((VID / a.clip).glob('*.png'))
@@ -120,14 +123,21 @@ def main():
          '-movflags', '+faststart', a.out],
         stdin=subprocess.PIPE)
 
-    labels = [('naive blend', (150, 150, 150)),
-              ('gauss render (new)', (125, 200, 170)),
-              ('maxY regress (26.80)', (150, 170, 240)),
-              ('ground truth', (90, 130, 240))]
+    if a.yhf:
+        labels = [('naive blend', (150, 150, 150)),
+                  ('gauss render', (125, 200, 170)),
+                  ('gauss + Y hard fuse', (110, 220, 210)),
+                  ('ground truth', (90, 130, 240))]
+    else:
+        labels = [('naive blend', (150, 150, 150)),
+                  ('gauss render (new)', (125, 200, 170)),
+                  ('maxY regress (26.80)', (150, 170, 240)),
+                  ('ground truth', (90, 130, 240))]
 
-    acc = {'blend': [], 'gauss': [], 'reg': []}
-    accs = {'blend': [], 'gauss': [], 'reg': []}
-    accg = {'blend': [], 'gauss': [], 'reg': []}
+    tags = ('blend', 'gauss', 'yhf') if a.yhf else ('blend', 'gauss', 'reg')
+    acc = {t: [] for t in tags}
+    accs = {t: [] for t in tags}
+    accg = {t: [] for t in tags}
 
     h = a.gap // 2
     for k in range(a.start + 1, a.start + 1 + a.n):
@@ -138,19 +148,25 @@ def main():
             T = ftgt(g_, ig)
             blend = ftgt(0.5 * va0 + 0.5 * vb0, 0.5 * ia0 + 0.5 * ib0)
             args = (va0, ia0, vb0, ib0)
+            m.y_hard_fuse = False
             yg = run(m, False, *args, scale=(1.0, 1.0), tau=tau)
-            yr = run(mr, True, *args, scale=(1.0, 1.0), tau=tau)
+            if a.yhf:
+                m.y_hard_fuse = True
+                yr = run(m, False, *args, scale=(1.0, 1.0), tau=tau)
+                m.y_hard_fuse = False
+            else:
+                yr = run(mr, True, *args, scale=(1.0, 1.0), tau=tau)
             st = max(sharp(T), 1e-9)
-            for tag, im in (('blend', blend), ('gauss', yg), ('reg', yr)):
+            for tag, im in zip(tags, (blend, yg, yr)):
                 acc[tag].append(psnr(im, T))
                 accs[tag].append(sharp(im) / st)
                 accg[tag].append(ghost_coef(im, T, blend))
-        pb, pg, pr = acc['blend'][-1], acc['gauss'][-1], acc['reg'][-1]
+        pb, pg, pr = acc['blend'][-1], acc['gauss'][-1], acc[tags[2]][-1]
 
         tiles = [to_bgr(blend), to_bgr(yg), to_bgr(yr), to_bgr(T)]
         scores = ['PSNR %.2f' % pb,
                   'PSNR %.2f  sharp %.2f' % (pg, accs['gauss'][-1]),
-                  'PSNR %.2f  sharp %.2f' % (pr, accs['reg'][-1]), '']
+                  'PSNR %.2f  sharp %.2f' % (pr, accs[tags[2]][-1]), '']
         canvas = np.zeros((H, W, 3), np.uint8)
         for i, (img, sc) in enumerate(zip(tiles, scores)):
             x0 = i * (PANEL[0] + GAP)
@@ -163,14 +179,14 @@ def main():
                         0.44, (230, 230, 230), 1, cv2.LINE_AA)
         raw.stdin.write(canvas.tobytes())
         if (k - a.start) % 12 == 0:
-            print('  %d/%d  blend %.2f  gauss %.2f  reg %.2f'
-                  % (k - a.start, a.n, pb, pg, pr), flush=True)
+            print('  %d/%d  blend %.2f  gauss %.2f  %s %.2f'
+                  % (k - a.start, a.n, pb, pg, tags[2], pr), flush=True)
 
     raw.stdin.close()
     raw.wait()
     n = len(acc['blend'])
     print('\n%s  n=%d' % (a.out, n))
-    for tag in ('blend', 'gauss', 'reg'):
+    for tag in tags:
         print('  %-6s PSNR %6.2f  sharp %.2f  ghost %5.3f'
               % (tag, sum(acc[tag]) / n, sum(accs[tag]) / n, sum(accg[tag]) / n))
     Path(a.out.replace('.mp4', '.json')).write_text(

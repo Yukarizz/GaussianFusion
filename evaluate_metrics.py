@@ -244,17 +244,17 @@ def generate_fused_frames(model, frame_pairs, device, scale, to_tensor,
 
     # Preload all GT frames as tensors.
     for i in range(n):
-        vis[i] = to_tensor(load_rgb(frame_pairs[i][0])).to(device)
-        ir[i] = to_tensor(load_rgb(frame_pairs[i][1])).to(device)
+        vis[i] = to_tensor(load_rgb(frame_pairs[i][0]))
+        ir[i] = to_tensor(load_rgb(frame_pairs[i][1]))
 
     tau_t = torch.tensor([0.5], dtype=torch.float32, device=device)
     for t in tqdm(range(1, n - 1), desc='fuse', leave=False):
-        vis0 = vis[t - 1].unsqueeze(0)
-        ir0 = ir[t - 1].unsqueeze(0)
-        vis1 = vis[t + 1].unsqueeze(0)
-        ir1 = ir[t + 1].unsqueeze(0)
+        vis0 = vis[t - 1].unsqueeze(0).to(device)
+        ir0 = ir[t - 1].unsqueeze(0).to(device)
+        vis1 = vis[t + 1].unsqueeze(0).to(device)
+        ir1 = ir[t + 1].unsqueeze(0).to(device)
         out = model(vis0, ir0, vis1, ir1, scale=scale, tau=tau_t)
-        fused[t] = out.squeeze(0).clamp(0, 1)
+        fused[t] = out.squeeze(0).clamp(0, 1).cpu()
 
     # Keep GT lists consistent with the (possibly capped) frame count.
     vis = vis[:n]
@@ -277,8 +277,8 @@ def evaluate_video(model, flow_eval, frame_pairs, metric_set, device,
         vis = [None] * n
         ir = [None] * n
         for i in range(n):
-            vis[i] = to_tensor(load_rgb(frame_pairs[i][0])).to(device)
-            ir[i] = to_tensor(load_rgb(frame_pairs[i][1])).to(device)
+            vis[i] = to_tensor(load_rgb(frame_pairs[i][0]))
+            ir[i] = to_tensor(load_rgb(frame_pairs[i][1]))
     else:
         fused, vis, ir, n = generate_fused_frames(
             model, frame_pairs, device, scale, to_tensor, max_frames)
@@ -292,9 +292,9 @@ def evaluate_video(model, flow_eval, frame_pairs, metric_set, device,
         for t in range(1, n - 1):
             if fused[t] is None:
                 continue  # boundary of a full dump or a missing saved frame
-            pred255 = torch.round(fused[t].unsqueeze(0) * 255)
-            vis255 = torch.round(vis[t].unsqueeze(0) * 255)
-            ir255 = torch.round(ir[t].unsqueeze(0) * 255)
+            pred255 = torch.round(fused[t].unsqueeze(0).to(device) * 255)
+            vis255 = torch.round(vis[t].unsqueeze(0).to(device) * 255)
+            ir255 = torch.round(ir[t].unsqueeze(0).to(device) * 255)
             for name in metric_set & set(M.REFERENCE_METRICS):
                 fn = M.REFERENCE_METRICS[name]
                 val = fn(pred255, vis255, ir255)  # [1]
@@ -305,9 +305,9 @@ def evaluate_video(model, flow_eval, frame_pairs, metric_set, device,
         for t in range(2, n - 2):
             if fused[t - 1] is None or fused[t] is None or fused[t + 1] is None:
                 continue  # need a complete 3-frame clip
-            g_clip = torch.stack([fused[t - 1], fused[t], fused[t + 1]]).unsqueeze(0)
-            r1_clip = torch.stack([vis[t - 1], vis[t], vis[t + 1]]).unsqueeze(0)
-            r2_clip = torch.stack([ir[t - 1], ir[t], ir[t + 1]]).unsqueeze(0)
+            g_clip = torch.stack([fused[t - 1], fused[t], fused[t + 1]]).unsqueeze(0).to(device)
+            r1_clip = torch.stack([vis[t - 1], vis[t], vis[t + 1]]).unsqueeze(0).to(device)
+            r2_clip = torch.stack([ir[t - 1], ir[t], ir[t + 1]]).unsqueeze(0).to(device)
             if 'biswe' in metric_set:
                 val = flow_eval.biswe(g_clip, r1_clip, r2_clip,
                                       use_occlusion=biswe_occ)
