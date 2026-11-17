@@ -359,6 +359,7 @@ class GaussianFusion(nn.Module):
             warp_inject=False,
             warp_residual=False,
             base_fuse='maxy',
+            unc_route=False,
             max_correct=False,
             alpha_router=False,
             mask_router=False,
@@ -617,6 +618,21 @@ class GaussianFusion(nn.Module):
         # c -> 0 is the hard max bit-exactly (floor preserved), c -> 1 is the
         # mean.  The head sees both modalities plus the cross-anchor
         # disagreement u, i.e. the temporal signal a still frame cannot carry.
+        # --- uncertainty-routed temporal fusion (URT) -------------------
+        # Picks WHICH modality to trust per pixel, instead of how far to
+        # soften the max.  c is a flip probability, so the effective weight
+        # spans [0,1] rather than [0.5,1]: the only way to reach a pixel whose
+        # correct answer sits on the far side of max.  See patch_urt.py for
+        # the measurements behind both claims.
+        self.unc_route = bool(unc_route)
+        if self.unc_route:
+            self.ur_head = nn.Sequential(
+                nn.Conv2d(7, 32, 3, padding=1), nn.ReLU(inplace=True),
+                nn.Conv2d(32, 32, 3, padding=1), nn.ReLU(inplace=True),
+                nn.Conv2d(32, 1, 3, padding=1))
+            nn.init.zeros_(self.ur_head[-1].weight)
+            nn.init.zeros_(self.ur_head[-1].bias)
+            self.ur_gate = nn.Parameter(torch.zeros(1))
         self.max_correct = bool(max_correct)
         if self.max_correct:
             self.maxcorr_head = nn.Sequential(
@@ -1735,6 +1751,29 @@ class GaussianFusion(nn.Module):
                           y + 1.773 * vcb], dim=1).clamp(0.0, 1.0)
 
     @staticmethod
+    def _maxy_fuse_routed(v, i, c):
+        """max-Y fusion where c is a flip probability, not a softness.
+
+        c in (0,1) per pixel; c = 0 reproduces _maxy_fuse bit-exactly, c = 1
+        swaps the choice.  The effective weight on the visible branch is
+        w = sel + c*(1 - 2*sel), so it covers all of [0,1] and the min-value of
+        the two branches is reachable -- which the softening form cannot do.
+        """
+        def _rgb2ycc(x):
+            r, g, b = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+            y = 0.299 * r + 0.587 * g + 0.114 * b
+            return y, (b - y) * 0.565, (r - y) * 0.713
+
+        vy, vcb, vcr = _rgb2ycc(v)
+        iy, _, _ = _rgb2ycc(i)
+        sel = (vy >= iy).to(vy.dtype)
+        we = sel + c * (1.0 - 2.0 * sel)
+        y = we * vy + (1.0 - we) * iy
+        return torch.cat([y + 1.403 * vcr,
+                          y - 0.344 * vcb - 0.714 * vcr,
+                          y + 1.773 * vcb], dim=1).clamp(0.0, 1.0)
+
+    @staticmethod
     def _swap_chroma(a, b):
         """Keep the luminance of `a`, take CbCr from `b` (same BT.601 rule as
         _maxy_fuse, so the two are interchangeable)."""
@@ -2165,7 +2204,36 @@ class GaussianFusion(nn.Module):
                 wi = 0.5 * (i0 + inn)
                 # 'mean' anchors on the visible warp mean only, which is the
                 # naive baseline; see patch_basefuse.py for the 8.3 dB gap.
-                if self.max_correct:
+                if self.unc_route:
+                    vy, iy = self._luma(wv), self._luma(wi)
+                    vy0, vyN = self._luma(w0), self._luma(wn)
+                    iy0, iyN = self._luma(i0), self._luma(inn)
+                    if vy0.shape[-2:] != vy.shape[-2:]:
+                        def _up(z):
+                            return F.interpolate(z, size=vy.shape[-2:],
+                                                 mode='bilinear',
+                                                 align_corners=False)
+                        vy0, vyN, iy0, iyN = _up(vy0), _up(vyN), _up(iy0), _up(iyN)
+                    d = vy - iy
+                    # cross-anchor disagreement: the one runtime signal with
+                    # real top-1% precision against the flip label (AUC 0.734)
+                    u_v = (vy0 - vyN).abs()
+                    u_i = (iy0 - iyN).abs()
+                    tv = (tau if torch.is_tensor(tau)
+                          else torch.tensor(float(tau), device=vy.device))
+                    tv = tv.to(vy.dtype).reshape(-1, 1, 1, 1)
+                    # anchors carry no interpolation error, so the router must
+                    # be silent there: envelope vanishes at tau = 0 and 1
+                    env = 4.0 * tv * (1.0 - tv)
+                    c = (torch.sigmoid(self.ur_head(torch.cat(
+                        [vy, iy, d, d.abs(), u_v, u_i, u_v - u_i], dim=1)))
+                        * self.ur_gate * env)
+                    base = self._maxy_fuse_routed(wv, wi, c)
+                    self._temporal_stats['ur_c_mean'] = c.mean().item()
+                    self._temporal_stats['ur_c_max'] = c.max().item()
+                    self._temporal_stats['ur_flip_frac'] = (
+                        (c > 0.5).to(c.dtype).mean().item())
+                elif self.max_correct:
                     vy, iy = self._luma(wv), self._luma(wi)
                     d = vy - iy
                     u = (self._luma(w0) - self._luma(wn)).abs()
