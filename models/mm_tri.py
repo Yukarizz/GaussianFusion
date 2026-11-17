@@ -372,19 +372,35 @@ class BidirEvidenceCorrector(nn.Module):
                               align_corners=True)
             d = self.max_delta * torch.tanh(d / self.max_delta)
 
-            # ---- focus: high motion where the other modality owns the evidence
-            motion = F.avg_pool2d(u_star.norm(dim=1, keepdim=True), 5, 1, 2)
-            motion = motion / (motion.amax(dim=(2, 3), keepdim=True) + 1e-6)
+            # ---- focus: a REGION HINT, one per modality --------------------
+            # The semantics being implemented: assume one modality is always
+            # usable.  When MY motion cannot be estimated, the other modality
+            # tells me WHERE to look back into my own frames -- so the map is
+            # (my evidence is gone) x (the other one moves) x (the other one is
+            # reliable).  It is not a blend weight and not an error predictor;
+            # an earlier version was scored as an error predictor and failed
+            # (AUC 0.455), which only rejected the wrong reading of it.
             e_vis_all = 0.5 * (e_fv + e_bv)
             e_ir_all = 0.5 * (e_fi + e_bi)
-            share_ir = e_ir_all / (e_vis_all + e_ir_all + 1e-6)
-            focus = motion * share_ir * e_ir_all
-            self._focus = F.interpolate(focus, size=u01.shape[-2:],
-                                        mode='bilinear', align_corners=False)
+            m_v = F.avg_pool2d(u_v.norm(dim=1, keepdim=True), 5, 1, 2)
+            m_i = F.avg_pool2d(u_i.norm(dim=1, keepdim=True), 5, 1, 2)
+            m_v = m_v / (m_v.amax(dim=(2, 3), keepdim=True) + 1e-6)
+            m_i = m_i / (m_i.amax(dim=(2, 3), keepdim=True) + 1e-6)
+            focus_vis = (1.0 - e_vis_all) * m_i * e_ir_all
+            focus_ir = (1.0 - e_ir_all) * m_v * e_vis_all
+            blind = 1.0 - torch.maximum(e_vis_all, e_ir_all)
 
+            def _up(z):
+                return F.interpolate(z, size=u01.shape[-2:], mode='bilinear',
+                                     align_corners=False)
+
+            self._focus = {'vis': _up(focus_vis), 'ir': _up(focus_ir),
+                           'blind': _up(blind)}
+            self._last_motion = {'vis': _up(u_v.norm(dim=1, keepdim=True)),
+                                 'ir': _up(u_i.norm(dim=1, keepdim=True))}
             self._last = {'e_vis': e_vis_all, 'e_ir': e_ir_all, 'd': d,
-                          'w_ir': share_i, 'trust': trust, 'focus': self._focus,
-                          'blind': self._blind,
+                          'w_ir': share_i, 'trust': trust,
+                          'focus': self._focus, 'blind': self._focus['blind'],
                           'valid_v': vv, 'valid_i': vi}
             self.stats = {
                 'ev_vis': float(e_vis_all.mean()),
@@ -393,7 +409,7 @@ class BidirEvidenceCorrector(nn.Module):
                 'd_abs': float(d.abs().mean()),
                 'd_max': float(d.abs().max()),
                 'valid': float(0.5 * (vv.mean() + vi.mean())),
-                'focus_mean': float(focus.mean()),
+                'focus_mean': float(focus_vis.mean()),
                 'blind_mean': float(blind.mean()),
                 'rv_px': float((us - u_bwd).norm(dim=1).median() * f),
                 'ri_px': float((i_fwd - i_bwd).norm(dim=1).median() * f),

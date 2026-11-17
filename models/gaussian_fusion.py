@@ -673,6 +673,12 @@ class GaussianFusion(nn.Module):
                               max_du=float(tri_max_du),
                               bfec=str(tri_bfec), bfec_ds=int(tri_bfec_ds))
         self.tri = None
+        # Zero-initialised: multiplying a feature map by (1 + 0*focus) is the
+        # exact identity, so step 0 is untouched.  Only created when the tri
+        # module exists, otherwise DDP would report an unused parameter on the
+        # baseline runs, which do not have one.
+        self.focus_gate = nn.Parameter(torch.zeros(1)) if self.tri_module else None
+        self._tri_focus = None
         if self.tri_module:
             self.tri = TriModalTemporal(ch=int(tri_ch), **self._tri_args)
         self._tri_T = None
@@ -1951,6 +1957,7 @@ class GaussianFusion(nn.Module):
             flow_01, flow_10, self._tri_med = self.tri.correct_flow(
                 vis_0, vis_N, ir_0, ir_N, flow_01, flow_10,
                 ir_flow_01, ir_flow_10, tau)
+            self._tri_focus = getattr(self.tri.bfec, '_focus', None)
             self._tri_T, self._tri_du, _od = self.tri.generators(
                 feat_vis_0, feat_vis_N, tau)
             self._temporal_stats['tri_du_abs'] = self._tri_du.abs().mean().item()
@@ -1971,6 +1978,22 @@ class GaussianFusion(nn.Module):
             flow_10[:, 1] *= scale_y
 
         # --- Step 4: Cross-modal fusion at the two anchor frames ---
+        # The region hint, applied as an attention on the OTHER modality's
+        # features: where this modality's own motion cannot be estimated, the
+        # other one says where to look, and its features get boosted there so
+        # the fusion head actually reads them.  Gate starts at 0.
+        if self.tri_module and self._tri_focus is not None and self.focus_gate is not None:
+            f_vis = self._tri_focus['vis']      # visible flow dead -> boost IR
+            f_ir = self._tri_focus['ir']        # mirrored case
+            g = self.focus_gate.to(feat_ir_0.dtype)
+            hw = feat_ir_0.shape[-2:]
+            f_vis = F.interpolate(f_vis, size=hw, mode='bilinear', align_corners=False)
+            f_ir = F.interpolate(f_ir, size=hw, mode='bilinear', align_corners=False)
+            feat_ir_0 = feat_ir_0 * (1.0 + g * f_vis)
+            feat_ir_N = feat_ir_N * (1.0 + g * f_vis)
+            feat_vis_0 = feat_vis_0 * (1.0 + g * f_ir)
+            feat_vis_N = feat_vis_N * (1.0 + g * f_ir)
+
         feat_fused_0 = self.fusion(feat_vis_0, feat_ir_0)   # F_0
         feat_fused_N = self.fusion(feat_vis_N, feat_ir_N)   # F_N
 
