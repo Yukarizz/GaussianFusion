@@ -1358,7 +1358,11 @@ def main():
                      # have never been supervised for that.
                      'conv_color', 'res_head',
                      # the max-Y correction head and its zero gate
-                     'maxcorr_head', 'ur_head', 'ur_gate')
+                     'maxcorr_head', 'ur_head', 'ur_gate',
+                     # the three task modules (models/mm_tri.py): correction,
+                     # generator and layer heads all get the head lr, their
+                     # gates ride along so they can leave zero
+                     'tri.')
     head_params, head_ids = [], set()
     for n, p in model.named_parameters():
         if any(n.startswith(pre) or n.startswith('module.' + pre)

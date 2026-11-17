@@ -20,6 +20,10 @@ try:
     from .ifnet_rife import IFNet
 except ImportError:
     from ifnet_rife import IFNet
+try:
+    from .mm_tri import TriModalTemporal
+except ImportError:
+    from mm_tri import TriModalTemporal
 
 from gsplat.project_gaussians_2d import project_gaussians_2d
 from gsplat.rasterize_sum import rasterize_gaussians_sum
@@ -361,6 +365,8 @@ class GaussianFusion(nn.Module):
             base_fuse='maxy',
             unc_route=False,
             max_correct=False,
+            tri_module=False, tri_layers=4, tri_hidden=32,
+            tri_max_delta=2.0, tri_max_du=1.5,
             alpha_router=False,
             mask_router=False,
             warp_blend=False, warp_blend_init=0.25,
@@ -645,6 +651,23 @@ class GaussianFusion(nn.Module):
             # Its gradient is sigmoid(head) != 0, so it starts moving at once
             # and drags the head with it.
             self.maxcorr_head_gate = nn.Parameter(torch.zeros(1))
+        # --- three task-specific modules (see models/mm_tri.py) ---------------
+        # Not a new fusion rule: the fusion-rule family is exhausted (hard max
+        # 30.374, every fixed softening below it).  These change the object
+        # being estimated -- the flow field, the tau-generators, and the layer
+        # stack -- which is the part of the problem that is specific to doing
+        # fusion and interpolation at the same time.
+        # Built lazily in forward once the encoder's channel count is known, so
+        # no config has to repeat n_feats.
+        self.tri_module = bool(tri_module)
+        self._tri_args = dict(layers=int(tri_layers), hidden=int(tri_hidden),
+                              max_delta=float(tri_max_delta),
+                              max_du=float(tri_max_du))
+        self.tri = None
+        self._tri_T = None
+        self._tri_du = None
+        self._tri_med = None
+        self._tri_prev_F = None
         # 1/k resolution residual (see patch_r43.py). 0/1 disables.
         self.res_bandlimit = int(res_bandlimit)
         # RIFE-style interpolator. See models/ifnet_rife.py: it regresses the
@@ -1891,6 +1914,32 @@ class GaussianFusion(nn.Module):
         feat_vis_0, feat_ir_0 = self.encode(vis_0, ir_0)
         feat_vis_N, feat_ir_N = self.encode(vis_N, ir_N)
 
+        # --- Step 2b: the three task modules (models/mm_tri.py) --------------
+        # Ordered as the physics runs: correct the motion field (BFEC), then
+        # build the two tau-generators of the frame (TSM), then let the layer
+        # stack use both (BFF-T, applied further down where `base` exists).
+        # BFEC runs HERE, before Step 3 rescales the flows, because that is the
+        # only point where the visible and infrared flows share a grid.
+        self._tri_med = None
+        self._tri_T = None
+        self._tri_du = None
+        if self.tri_module:
+            if self.tri is None:
+                self.tri = TriModalTemporal(
+                    ch=int(feat_vis_0.shape[1]), **self._tri_args)
+                self.tri = self.tri.to(feat_vis_0.device)
+                print('[tri] built: ch=%d layers=%d hidden=%d' % (
+                    feat_vis_0.shape[1], self._tri_args['layers'],
+                    self._tri_args['hidden']))
+            flow_01, flow_10, self._tri_med = self.tri.correct_flow(
+                vis_0, vis_N, ir_0, ir_N, flow_01, flow_10,
+                ir_flow_01, ir_flow_10, tau)
+            self._tri_T, self._tri_du, _od = self.tri.generators(
+                feat_vis_0, feat_vis_N, tau)
+            self._temporal_stats['tri_du_abs'] = self._tri_du.abs().mean().item()
+            self._temporal_stats['tri_T_mean'] = self._tri_T.mean().item()
+            self._temporal_stats['tri_med_mean'] = self._tri_med.mean().item()
+
         # --- Step 3: Adapt flow to feature resolution ---
         # Features are same resolution as input (encoder preserves spatial dims)
         if feat_vis_0.shape[2:] != flow_01.shape[2:]:
@@ -2069,6 +2118,16 @@ class GaussianFusion(nn.Module):
             else:
                 d0 = -t * flow_01
                 dn = -(1.0 - t) * flow_10
+            if self._tri_du is not None:
+                # TSM's parabolic displacement: the one motion shape a linear
+                # model cannot express. It vanishes at both anchors, so the
+                # anchor warps stay exact.
+                du = self._tri_du.to(d0.dtype)
+                if du.shape[-2:] != d0.shape[-2:]:
+                    du = F.interpolate(du, size=d0.shape[-2:],
+                                       mode='bilinear', align_corners=False)
+                d0 = d0 - du
+                dn = dn - du
             w0 = flow_warp(vis_0, d0)
             wn = flow_warp(vis_N, dn)
             # flow_res is the residual head's correction, learned in the visible
@@ -2249,6 +2308,15 @@ class GaussianFusion(nn.Module):
                 else:
                     base = (wv if self.base_fuse == 'mean'
                             else self._maxy_fuse(wv, wi))
+            if self.tri is not None and self._tri_T is not None:
+                # BFF-T: replace "one modality wins this pixel" with a
+                # depth-ordered stack. Zero-gated residual around `base`, so at
+                # init this is the baseline bit-exactly.
+                base = self.tri.fuse(
+                    w0, wn, i0, inn, feat_vis_0, feat_vis_N, tau,
+                    self._tri_T, self._tri_med, base,
+                    prev_F=self._tri_prev_F)
+                self._temporal_stats.update(getattr(self.tri, 'stats', {}))
             self._warp_base = base
             if self._warp_pair_armed:
                 # Y-space fused candidates: each endpoint warp passed through

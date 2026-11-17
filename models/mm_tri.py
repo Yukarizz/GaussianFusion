@@ -1,0 +1,508 @@
+"""Three task-specific modules for multi-modal video fusion + interpolation.
+
+The baseline picks max(Yv, Yi) per pixel.  Every "improvement" that keeps that
+form and only learns a weight has been measured and lost (BASELINE.md,
+configs/train/train-m3svd-urt.yaml) -- the fusion-rule family is exhausted, and
+softening it is the low-level thing we are trying to get away from.  These
+three modules do not change the weight; they change the OBJECT being estimated:
+
+  BFEC   Bidirectional Flow Error Correction
+         corrects the motion field instead of the image, and the correction is
+         constrained to a group element (a skew-symmetric pair u01 / u10), so
+         it cannot manufacture the one thing the medium does and a rigid
+         surface does not: dissipation.
+
+  TSM    dual-geodesic Temporal Stability Module
+         the frame at tau has exactly two generators -- surface displacement u
+         and medium optical depth od.  TSM makes both polynomial in tau, so the
+         estimate is smooth in tau by construction rather than per-tau
+         independent (C^0) as a feed-forward interpolator is.
+
+  BFF-T  Bimodal Feature Fusion with Temporal reference
+         replaces "which modality wins this pixel" by "which surface owns this
+         LAYER, and in what depth order", then composites front to back by
+         alpha-over.  The medium is a layer that exists only in the visible
+         stack, so the two modalities stop competing for the same pixel.
+
+Why these three and not one: they fail in different variables.  BFEC lives in
+the motion field, TSM in the temporal axis, BFF-T in the layer stack.  A single
+module that touched all three would be untestable, which is the mistake the
+twelve-regulariser run made.
+
+All three are zero-gated: at initialisation the output is bit-identical to the
+baseline, so any later change is attributable.
+"""
+
+from __future__ import annotations
+
+import sys
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from warp_utils import flow_warp
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+# ---------------------------------------------------------------------------
+
+def _luma(x: torch.Tensor) -> torch.Tensor:
+    """BT.601 luma, identical to GaussianFusion._luma / _maxy_fuse."""
+    return 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+
+
+def _tau_embed(tau: torch.Tensor, dtype) -> torch.Tensor:
+    """[B, 4] fixed sinusoid in tau. No parameters: tau is known exactly, and a
+    learned embedding of a scalar that takes only a handful of values would just
+    memorise the training schedule."""
+    t = tau.reshape(-1, 1).to(dtype)
+    return torch.cat([torch.sin(math.pi * t), torch.cos(math.pi * t),
+                      torch.sin(2 * math.pi * t), torch.cos(2 * math.pi * t)],
+                     dim=1)
+
+
+def _div(u: torch.Tensor) -> torch.Tensor:
+    """Discrete divergence of a 2-channel displacement field.
+
+    This is the quantity that separates the two layers.  Rigid surface motion is
+    (locally) a translation plus rotation, whose divergence vanishes except on a
+    one-pixel boundary; the smoke front expands, so its divergence is positive
+    over a region.  A group element cannot produce a positive divergence
+    integral, which is why BFEC's correction is constrained to one.
+    """
+    ux, uy = u[:, 0:1], u[:, 1:2]
+    dx = F.pad(ux[:, :, :, 1:] - ux[:, :, :, :-1], (0, 1, 0, 0))
+    dy = F.pad(uy[:, :, 1:, :] - uy[:, :, :-1, :], (0, 0, 0, 1))
+    return dx + dy
+
+
+def _take(x: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """Gather, at every pixel, layer k[b, y, x] out of x[b, K, ...].
+
+    The depth order is a per-pixel decision, not a per-image one: the stack at a
+    pixel is ordered by that pixel's own depths, so k is a map, not a scalar.
+    """
+    b = x.shape[0]
+    lead = x.shape[2:-2]
+    hw = x.shape[-2:]
+    idx = k.view(b, 1, *([1] * len(lead)), *hw).expand(b, 1, *lead, *hw)
+    return torch.gather(x, 1, idx).squeeze(1)
+
+
+def _ds(x: torch.Tensor, f: int) -> torch.Tensor:
+    if f <= 1:
+        return x
+    return F.interpolate(x, scale_factor=1.0 / f, mode='area')
+
+
+# ---------------------------------------------------------------------------
+# Module 1 -- BFEC
+# ---------------------------------------------------------------------------
+
+class BidirFlowCorrector(nn.Module):
+    """Bidirectional flow error correction.
+
+    The task-level problem this addresses: RIFE-class interpolators are trained
+    on one modality.  In smoke the visible flow is not merely noisy, it is
+    *wrong in a structured way* -- the drifting medium contributes apparent
+    motion that no surface has.  The standard remedy is the forward-backward
+    consistency check, and it fails exactly here: a drifting, expanding medium
+    produces a flow whose round trip is *approximately closed* while the
+    displacement is meaningless, because the medium is advected and diffused, so
+    there is no material point to return to.  The check certifies the worst
+    region as the best.
+
+    What BFEC does instead of trusting that check:
+
+    1. It computes the certificates but never thresholds them into a mask:
+       round-trip residual evaluated at BOTH endpoints (r0, rN), their
+       asymmetry, the divergence of u01, and the visible/infrared disagreement.
+       The asymmetry matters because a group element gives r0 == rN, whereas a
+       dissipative process gives two different answers depending on which end
+       you close the loop from.
+
+    2. It predicts a correction df and applies it as (u01 + df, u10 - df).  That
+       pair is skew-symmetric, so its net circulation is zero: the correction
+       can move the flow towards a rigid surface, it cannot move it towards an
+       expanding medium.  A free 4-channel correction could, and then the module
+       would be able to "explain" smoke by adding more smoke.
+
+    3. The correction is shaped by 4*tau*(1-tau): at an anchor there is no
+       interpolation error to correct, so the module is silent there.
+
+    Output `med` (the normalised round-trip asymmetry) is not a statistic; it is
+    the input the fusion module needs in order to know where a *medium* sits in
+    front of the surface, which is a layer the infrared simply does not have.
+    """
+
+    def __init__(self, hidden: int = 32, max_delta: float = 2.0, ds: int = 2):
+        super().__init__()
+        self.max_delta = float(max_delta)
+        self.ds = int(ds)
+        # 13 = u01(2) u10(2) u_ir01(2) r0 rN asym div disagr e_vis e_ir
+        self.trunk = nn.Sequential(
+            nn.Conv2d(13, hidden, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, hidden, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 2, 3, padding=1))
+        nn.init.zeros_(self.trunk[-1].weight)
+        nn.init.zeros_(self.trunk[-1].bias)
+        self.gate = nn.Parameter(torch.zeros(1))
+
+    def certificates(self, u01, u10, i01, e_vis, e_ir):
+        r0 = (u01 + flow_warp(u10, u01)).norm(dim=1, keepdim=True)
+        rn = (u10 + flow_warp(u01, u10)).norm(dim=1, keepdim=True)
+        asym = (r0 - rn).abs() / (r0 + rn + 1e-3)
+        dis = (u01 - i01).norm(dim=1, keepdim=True)
+        return torch.cat([u01, u10, i01, r0, rn, asym, _div(u01), dis,
+                          e_vis, e_ir], dim=1), asym
+
+    def forward(self, vis_0, vis_N, ir_0, ir_N, u01, u10, i01=None, i10=None,
+                tau=None):
+        if tau is None:
+            tau = u01.new_tensor(0.5)
+        z = torch.zeros_like(u01)
+        a01 = i01 if i01 is not None else z
+        a10 = i10 if i10 is not None else torch.zeros_like(u10)
+
+        # Photometric pair consistency: warp the N anchor back to 0 with the
+        # flow itself. A field that is wrong in a structured way still explains
+        # N where the medium is smooth, so this is evidence, not truth.
+        with torch.no_grad():
+            e_vis = (_luma(vis_0) - _luma(flow_warp(vis_N, -u01))).abs()
+            e_ir = (_luma(ir_0) - _luma(flow_warp(ir_N, -a01))).abs()
+
+        # The medium field is computed from the UNCORRECTED flow and is
+        # therefore independent of tau. That is not a detail: a certificate
+        # that changes with where in time you query it would make the layer
+        # stack jump between adjacent tau, which is the instability this task
+        # is supposed to be free of. The correction below is allowed to depend
+        # on tau (env); the judgement about what is medium is not.
+        with torch.no_grad():
+            r0 = (u01 + flow_warp(u10, u01)).norm(dim=1, keepdim=True)
+            rn = (u10 + flow_warp(u01, u10)).norm(dim=1, keepdim=True)
+            asym = (r0 - rn).abs() / (r0 + rn + 1e-3)
+            med = asym / (asym.amax(dim=(2, 3), keepdim=True) + 1e-6)
+
+        f = self.ds
+        inp, _ = self.certificates(
+            _ds(u01, f), _ds(u10, f), _ds(a01, f), _ds(e_vis, f), _ds(e_ir, f))
+
+        t = tau.reshape(-1, 1, 1, 1).to(inp.dtype)
+        env = 4.0 * t * (1.0 - t)
+        df = torch.tanh(self.trunk(inp)) * self.gate * self.max_delta * env
+        df = F.interpolate(df, size=u01.shape[-2:], mode='bilinear',
+                           align_corners=True)
+
+        # Skew-symmetric by construction: one field, two opposite signs.
+        u01c = u01 + df
+        u10c = u10 - df
+
+        return u01c, u10c, med.clamp(0.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
+# Module 2 -- TSM
+# ---------------------------------------------------------------------------
+
+class DualGeodesicTemporal(nn.Module):
+    """Dual-geodesic temporal stabilisation.
+
+    A frame at tau is not a point on a straight line between two frames.  It is
+    generated by two variables that interpolate in two DIFFERENT spaces:
+
+      surface   displacement is additive      u_tau = (1-t) u_0 + t u_N
+                (a group: midpoint motion is the mean displacement)
+      medium    optical depth is additive     od_tau = (1-t) od_0 + t od_N
+                (Beer-Lambert over the path; linear in od, exponential in
+                 transmitted intensity)
+
+    Every temporal stabiliser that operates on one space is therefore wrong for
+    the other: averaging intensities over tau is wrong for the medium (its
+    transmission is exp(-od), so the mean of two transmissions is not the
+    transmission of the mean depth), and smoothing displacement is wrong for a
+    surface that has acceleration.
+
+    TSM never touches the image.  It makes both generators polynomial in tau --
+    od affine, the displacement correction parabolic -- so the estimate is
+    smooth in tau by construction.  That is what removes flicker: a sequence
+    rendered at many tau from one pair is then a smooth function of tau, not a
+    family of independent predictions.  A feed-forward interpolator with no
+    constraint on tau is only C^0 in tau, which is exactly what "temporal
+    instability" means for a variable the network can be queried at anywhere.
+
+    The parabolic term also earns its keep physically: with a constant
+    acceleration a, u_tau = tau*u + tau^2/2 * a, i.e. the correction that
+    vanishes at both anchors and bends the path in between -- the one motion
+    shape a linear displacement model cannot express.  We parameterise it as
+    tau(1-tau) so it is bounded and anchor-exact.
+    """
+
+    def __init__(self, ch: int = 48, hidden: int = 32, max_du: float = 1.5):
+        super().__init__()
+        self.max_du = float(max_du)
+        self.od_head = nn.Sequential(
+            nn.Conv2d(ch, hidden, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 1, 3, padding=1))
+        # bias -2 -> od ~ 0.13 -> T ~ 0.88 at init, i.e. a mostly transparent
+        # medium. Starting from od = 0 would make the initial transmittance
+        # exactly 1 and the medium layer invisible, which hides a sign error.
+        nn.init.zeros_(self.od_head[-1].weight)
+        nn.init.constant_(self.od_head[-1].bias, -2.0)
+        self.acc_head = nn.Sequential(
+            nn.Conv2d(2 * ch, hidden, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, 2, 3, padding=1))
+        nn.init.zeros_(self.acc_head[-1].weight)
+        nn.init.zeros_(self.acc_head[-1].bias)
+        # strength of the recurrent od filter; 0 -> the pair alone decides.
+        self.smooth = nn.Parameter(torch.zeros(1))
+
+    def forward(self, F0, FN, tau, prev_od=None):
+        od0 = F.softplus(self.od_head(F0))
+        odN = F.softplus(self.od_head(FN))
+        t = tau.reshape(-1, 1, 1, 1).to(od0.dtype)
+        od = (1.0 - t) * od0 + t * odN
+
+        if prev_od is not None:
+            if prev_od.shape[-2:] != od.shape[-2:]:
+                prev_od = F.interpolate(prev_od, size=od.shape[-2:],
+                                        mode='bilinear', align_corners=False)
+            # A correction IN LOG SPACE. Filtering transmittance instead would
+            # bias the depth towards whatever the filter last saw, because the
+            # mean of exponentials is not the exponential of the mean.
+            od = od + self.smooth * (prev_od - od)
+
+        T = torch.exp(-od.clamp(0.0, 8.0))
+        du = (torch.tanh(self.acc_head(torch.cat([F0, FN], dim=1)))
+              * self.max_du * 4.0 * t * (1.0 - t))
+        return T, du, od
+
+
+# ---------------------------------------------------------------------------
+# Module 3 -- BFF-T
+# ---------------------------------------------------------------------------
+
+class TemporalReference(nn.Module):
+    """FiLM modulation from a temporal reference set.
+
+    The reference is not the current frame's own features; it is the two
+    anchor times (what the scene IS at 0 and N) plus tau itself and, when
+    available, the previous rendered frame's feature.  Without this the layer
+    assignment at tau is a function of tau alone and cannot know whether the
+    occluder it sees is growing or shrinking -- which is the difference between
+    a surface and a medium, and therefore the difference between the two
+    modalities' roles in this frame.
+    """
+
+    def __init__(self, ch: int, ref_ch: int | None = None, hidden: int = 64):
+        super().__init__()
+        ref_ch = int(ref_ch or ch)
+        self.tau_mlp = nn.Sequential(nn.Linear(4, hidden), nn.SiLU(),
+                                     nn.Linear(hidden, 2 * ch))
+        self.ref_mlp = nn.Sequential(nn.Linear(ref_ch, hidden), nn.SiLU(),
+                                     nn.Linear(hidden, 2 * ch))
+        # zero-init the last layer of both -> gamma = beta = 0 -> identity at
+        # init, same convention as every other gate in this project.
+        nn.init.zeros_(self.tau_mlp[-1].weight)
+        nn.init.zeros_(self.tau_mlp[-1].bias)
+        nn.init.zeros_(self.ref_mlp[-1].weight)
+        nn.init.zeros_(self.ref_mlp[-1].bias)
+        self.gate = nn.Parameter(torch.zeros(1))
+
+    def forward(self, x, F0, FN, tau, prev=None):
+        g0 = F0.mean(dim=(2, 3))
+        gN = FN.mean(dim=(2, 3))
+        gp = prev.mean(dim=(2, 3)) if prev is not None else 0.5 * (g0 + gN)
+        e = self.ref_mlp(g0 + gN + gp) + self.tau_mlp(_tau_embed(tau, x.dtype))
+        gamma, beta = e.chunk(2, dim=1)
+        g = self.gate.to(x.dtype)
+        return x * (1.0 + g * gamma.view(-1, gamma.shape[1], 1, 1)) \
+            + g * beta.view(-1, beta.shape[1], 1, 1)
+
+
+class LayeredBimodalFusion(nn.Module):
+    """Depth-ordered layer compositing instead of a per-pixel modality choice.
+
+    The baseline's decision space is: at pixel p, take visible or infrared.  One
+    layer, two labels.  That form cannot represent the case this task actually
+    contains -- a heat source seen through smoke is BEHIND a medium that only
+    the visible camera records -- because the medium and the surface occupy the
+    same pixel and the baseline can only pick one number for it.
+
+    BFF-T gives each pixel a stack: K surface layers plus one medium layer that
+    exists only in the visible stack (rho_vis = (1,1) vs rho_ir = (1,0) in the
+    layered observation model).  Each layer owns an opacity, a depth, and a
+    discrete SOURCE among the four warped candidates (vis@0, vis@N, ir@0,
+    ir@N).  The composite is front-to-back alpha-over:
+
+        out = sum_k  (prod_{j<k} 1-a_j) * a_k * C_k
+
+        which is not a convex combination of the two modalities: the opacity of a
+    near layer suppresses everything behind it, and the same two pixels can
+    appear at two different depths in the same frame.  Whatever the stack leaves
+    unexplained falls through to `base`, so the composite stays well posed.
+
+    The source is chosen by a hard argmax with a straight-through gradient, not
+    by a softmax weight.  A soft per-layer weight would smuggle the very thing
+    we are removing back in -- a blend of the two modalities -- and the
+    repository has already measured that every blend of them loses to a choice
+    (the softening family: -0.05 dB to -11.9 dB).  The gradient still flows into
+    the logits, so the head learns WHICH candidate, never a compromise.
+
+    The whole composite is returned as a zero-gated residual around `base`, so
+    step 0 is the baseline bit-exactly and the layer stack has to earn its way.
+    """
+
+    def __init__(self, ch: int = 48, layers: int = 4, hidden: int = 32,
+                 ds: int = 2, airlight: float = 0.85):
+        super().__init__()
+        self.K = int(layers)
+        self.ds = int(ds)
+        self.airlight = float(airlight)
+        # F0, FN, T, med, tau, luma(base)
+        self.inp = nn.Conv2d(2 * ch + 4, hidden, 1)
+        self.trunk = nn.Sequential(
+            nn.Conv2d(hidden, hidden, 3, padding=1), nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, hidden, 3, padding=1), nn.ReLU(inplace=True))
+        self.ref = TemporalReference(hidden, ref_ch=ch)
+        # per layer: alpha, depth, 2 source logits (visible / infrared)
+        self.head = nn.Conv2d(hidden, self.K * 4, 1)
+        nn.init.zeros_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
+        # alpha logit starts at -4 (a ~ 0.018): the stack begins EMPTY and has
+        # to be filled by the loss. Starting at 0.5 would make the composite a
+        # half-transparent mess at step 0 and every subsequent measurement
+        # would be about that mess rather than about the layers.
+        # channel layout is [K, 4] flattened, so the alpha logit of layer k
+        # sits at 4*k -- not at k.
+        with torch.no_grad():
+            self.head.bias[0::4].fill_(-5.0)
+        self.gate = nn.Parameter(torch.zeros(1))
+
+    def forward(self, w0, wn, i0, inn, F0, FN, tau, T, med, base,
+                prev=None, prev_F=None):
+        if T.shape[-2:] != F0.shape[-2:]:
+            T = F.interpolate(T, size=F0.shape[-2:], mode='bilinear',
+                              align_corners=False)
+        if med.shape[-2:] != F0.shape[-2:]:
+            med = F.interpolate(med, size=F0.shape[-2:], mode='bilinear',
+                                align_corners=False)
+        tmap = tau.reshape(-1, 1, 1, 1).expand(-1, 1, *F0.shape[-2:]).to(F0.dtype)
+
+        x = torch.cat([F0, FN, T, med, tmap, _ds(_luma(base), 1)], dim=1)
+        x = self.inp(x)
+        if self.ds > 1:
+            x = _ds(x, self.ds)
+        x = self.trunk(x)
+        x = self.ref(x, F0, FN, tau, prev_F)
+        p = self.head(x)
+
+        hw = base.shape[-2:]
+        if p.shape[-2:] != hw:
+            p = F.interpolate(p, size=hw, mode='bilinear', align_corners=False)
+        if T.shape[-2:] != hw:
+            T = F.interpolate(T, size=hw, mode='bilinear', align_corners=False)
+        if med.shape[-2:] != hw:
+            med = F.interpolate(med, size=hw, mode='bilinear',
+                                align_corners=False)
+
+        p = p.view(p.shape[0], self.K, 4, *hw)
+        alpha = torch.sigmoid(p[:, :, 0])
+        depth = p[:, :, 1]
+        src = p[:, :, 2:4]
+
+        # hard source assignment with a straight-through gradient
+        idx = src.argmax(dim=2, keepdim=True)                    # [B,K,1,H,W]
+        soft = torch.softmax(src, dim=2)
+        onehot = F.one_hot(idx.squeeze(2), 2).permute(0, 1, 4, 2, 3).to(soft.dtype)
+        pick = onehot - soft.detach() + soft                     # fwd onehot, bwd soft
+
+        # The two candidates are the PAIR MEANS of each modality, not the four
+        # single-endpoint warps. A single warp is the anchor resampled at
+        # tau*flow: bilinear sampling makes it only piecewise-linear in tau, and
+        # with the other endpoint absent nothing cancels that. Left un-averaged,
+        # a layer colour carries |d2I/dtau2| several times the baseline's, i.e.
+        # the module would inject exactly the temporal instability TSM exists to
+        # remove. The endpoint decision is not lost -- it is the baseline's own
+        # job and BFEC's; this stack decides which MODALITY owns which layer.
+        cand = torch.stack([0.5 * (w0 + wn), 0.5 * (i0 + inn)], dim=1)
+        # colour of layer k = the candidate it picked (a gather, not a blend)
+        C = (cand.unsqueeze(1) * pick.unsqueeze(3)).sum(dim=2)    # [B,K,3,H,W]
+
+        order = torch.argsort(depth.detach(), dim=1)              # near -> far
+        out = torch.zeros_like(C[:, 0])
+        Tacc = torch.ones_like(alpha[:, 0])
+        for i in range(self.K):
+            k = order[:, i]
+            a = _take(alpha, k)
+            out = out + Tacc * a * _take(C, k)
+            Tacc = Tacc * (1.0 - a)
+        # Whatever the stack does not explain falls through to the baseline's
+        # own fused estimate. Without this the composite is not well posed --
+        # an empty stack would be black -- and the module would be free to
+        # darken the frame instead of explaining it.
+        out = out + Tacc * base
+
+        # Medium layer: in front of the whole surface stack, and it belongs to
+        # the visible stack only.  Its opacity is the attenuation 1-T that the
+        # optical depth predicts, gated by the flow's dissipation index, so a
+        # region whose motion is a group element (rigid surface) cannot claim to
+        # be a medium no matter what the opacity head says.
+        # No dissipation, no medium: the layer is present exactly where the
+        # flow's round-trip asymmetry says a non-group process is, and nowhere
+        # else. A 0.3 floor would put a haze layer on clear pixels too.
+        a_med = ((1.0 - T) * med).clamp(0.0, 1.0)
+        comp = a_med * self.airlight + (1.0 - a_med) * out
+
+        g = self.gate.to(comp.dtype)
+        fused = (base + g * (comp - base)).clamp(0.0, 1.0)
+
+        with torch.no_grad():
+            self.stats = {
+                'tri_a_med': a_med.mean().item(),
+                'tri_alpha_mean': alpha.mean().item(),
+                'tri_depth_std': depth.std().item(),
+                'tri_src_vis': (idx == 0).to(alpha.dtype).mean().item(),
+                'tri_src_ir': (idx == 1).to(alpha.dtype).mean().item(),
+                'tri_T_mean': T.mean().item(),
+                'tri_gate': self.gate.item(),
+            }
+        self._last = {'alpha': alpha, 'depth': depth, 'idx': idx, 'T': T,
+                      'med': med, 'comp': comp}
+        return fused
+
+
+class TriModalTemporal(nn.Module):
+    """Container: the three modules in the order the physics runs.
+
+    flow (BFEC) -> generators (TSM) -> layer stack (BFF-T).  Each stage hands
+    the next the one field it cannot compute itself: BFEC gives the medium's
+    dissipation index, TSM gives transmittance and the parabolic displacement,
+    BFF-T consumes both to place the medium in the stack.
+    """
+
+    def __init__(self, ch: int = 48, layers: int = 4, hidden: int = 32,
+                 max_delta: float = 2.0, max_du: float = 1.5, ds: int = 2):
+        super().__init__()
+        self.bfec = BidirFlowCorrector(hidden=hidden, max_delta=max_delta, ds=ds)
+        self.tsm = DualGeodesicTemporal(ch=ch, hidden=hidden, max_du=max_du)
+        self.bff = LayeredBimodalFusion(ch=ch, layers=layers, hidden=hidden,
+                                        ds=ds)
+        self.stats = {}
+
+    def correct_flow(self, vis_0, vis_N, ir_0, ir_N, u01, u10,
+                     i01=None, i10=None, tau=None):
+        return self.bfec(vis_0, vis_N, ir_0, ir_N, u01, u10, i01, i10, tau)
+
+    def generators(self, F0, FN, tau, prev_od=None):
+        return self.tsm(F0, FN, tau, prev_od)
+
+    def fuse(self, w0, wn, i0, inn, F0, FN, tau, T, med, base,
+             prev=None, prev_F=None):
+        out = self.bff(w0, wn, i0, inn, F0, FN, tau, T, med, base,
+                       prev=prev, prev_F=prev_F)
+        self.stats.update(getattr(self.bff, 'stats', {}))
+        return out
