@@ -364,6 +364,12 @@ def Metric_Qabf(batch, ref1, ref2):
 # ---------------------------------------------------------------------------
 # Flow-based metrics (BiSWE / MS2R) using this project's SEA-RAFT flow
 # ---------------------------------------------------------------------------
+# VF-Bench reports BiSWE in [0, 255] intensity units (compute_metrics rounds
+# images to 255 first). Our tensors live in [0, 1]; multiplying the residual by
+# this constant reproduces the published scale exactly.
+BISWE_INTENSITY_SCALE = 255.0
+
+
 class FlowMetrics:
     """BiSWE and MS2R built on the project's own optical flow model.
 
@@ -432,8 +438,11 @@ class FlowMetrics:
         recon_prev = self.flow_warp(prev, flow_cur2prev)
         recon_next = self.flow_warp(nxt, flow_cur2next)
 
-        diff_prev = torch.abs(cur - recon_prev).mean(1)
-        diff_next = torch.abs(cur - recon_next).mean(1)
+        # VF-Bench computes BiSWE on [0,255] images; this project keeps tensors
+        # in [0,1], so rescale the residual to stay numerically comparable with
+        # the published UniVF table (flow and masks are pixel units either way).
+        diff_prev = torch.abs(cur - recon_prev).mean(1) * BISWE_INTENSITY_SCALE
+        diff_next = torch.abs(cur - recon_next).mean(1) * BISWE_INTENSITY_SCALE
 
         err_prev = (mask_prev * diff_prev).sum(dim=(1, 2)) / (mask_prev.sum(dim=(1, 2)) + 1e-10)
         err_next = (mask_next * diff_next).sum(dim=(1, 2)) / (mask_next.sum(dim=(1, 2)) + 1e-10)
