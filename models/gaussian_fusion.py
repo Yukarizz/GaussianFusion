@@ -368,6 +368,8 @@ class GaussianFusion(nn.Module):
             tri_module=False, tri_layers=4, tri_hidden=32,
             tri_max_delta=2.0, tri_max_du=1.5, tri_ch=48,
             tri_bfec='v1', tri_bfec_ds=4,
+            tri_du_mode='common', tri_bff_shift=False, tri_max_shift=8.0,
+            tri_bff_alpha=0.0,
             alpha_router=False,
             mask_router=False,
             warp_blend=False, warp_blend_init=0.25,
@@ -668,10 +670,14 @@ class GaussianFusion(nn.Module):
         # (n_feats / 2 for the vis+ir branch); it is asserted at the first
         # forward rather than silently patched.
         self.tri_module = bool(tri_module)
+        self.tri_du_mode = str(tri_du_mode)
         self._tri_args = dict(layers=int(tri_layers), hidden=int(tri_hidden),
                               max_delta=float(tri_max_delta),
                               max_du=float(tri_max_du),
-                              bfec=str(tri_bfec), bfec_ds=int(tri_bfec_ds))
+                              bfec=str(tri_bfec), bfec_ds=int(tri_bfec_ds),
+                              bff_shift=bool(tri_bff_shift),
+                              max_shift=float(tri_max_shift),
+                              bff_alpha=float(tri_bff_alpha))
         self.tri = None
         # Zero-initialised: multiplying a feature map by (1 + 0*focus) is the
         # exact identity, so step 0 is untouched.  Only created when the tri
@@ -2194,8 +2200,18 @@ class GaussianFusion(nn.Module):
                 if du.shape[-2:] != d0.shape[-2:]:
                     du = F.interpolate(du, size=d0.shape[-2:],
                                        mode='bilinear', align_corners=False)
-                d0 = d0 - du
-                dn = dn - du
+                if self.tri_du_mode == 'diff':
+                    # Difference mode.  Common mode (both warps moved the same
+                    # way) is a global translation of the rendered frame, which
+                    # the photometric loss barely sees: measured, 1 px common
+                    # costs 0.19 dB while 1 px differential costs 2.38 dB, a
+                    # 12.8x observability gap -- and |du| duly stayed at 0.01 px
+                    # through training.
+                    d0 = d0 - du
+                    dn = dn + du
+                else:
+                    d0 = d0 - du
+                    dn = dn - du
             w0 = flow_warp(vis_0, d0)
             wn = flow_warp(vis_N, dn)
             # flow_res is the residual head's correction, learned in the visible

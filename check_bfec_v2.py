@@ -31,7 +31,7 @@ dev = 'cuda:0'
 to_t = T.ToTensor()
 D = 'data/M3SVD/test'
 CKPT = 'save/run_base2/epoch_3.pth'
-CFG = 'configs/train/train-m3svd-tri-v2.yaml'
+CFG = os.environ.get('CFG', 'configs/train/train-m3svd-tri-v2.yaml')
 CROP = int(os.environ.get('CROP', '0'))     # 0 = full frame
 
 SCENES = [('1230_1154', 365, 'bus, both modalities fine'),

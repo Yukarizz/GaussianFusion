@@ -602,9 +602,28 @@ class LayeredBimodalFusion(nn.Module):
     """
 
     def __init__(self, ch: int = 48, layers: int = 4, hidden: int = 32,
-                 ds: int = 2, airlight: float = 0.85):
+                 ds: int = 2, airlight: float = 0.85, shift: bool = False,
+                 max_shift: float = 8.0, alpha_init: float = 0.0):
         super().__init__()
         self.K = int(layers)
+        # A layer's colour has to come from where that SURFACE is, not from the
+        # pixel it happens to occupy.  With same-pixel candidates the composite
+        # is provably the convex hull of {base, c_vis, c_ir}: the oracle over that
+        # set scores 29.59 dB, BELOW our 30.64 dB model, so the family has no step
+        # left.  Allowing +-4/8 px shifts lifts the oracle to 31.32 (+1.73 dB,
+        # 5/5 clips), which is what this head is for.
+        self.shift = bool(shift)
+        self.max_shift = float(max_shift)
+        # Coupling that has to be broken on purpose: a layer's DISPLACEMENT only
+        # matters through the stack, so with every alpha at exactly 0 the
+        # displacement head receives no gradient at all and can never learn.  A
+        # non-zero starting opacity gives it a path; the stack can still close
+        # again if the shifted candidates do not help.
+        self.alpha_init = float(alpha_init)
+        if self.shift:
+            self.disp_head = nn.Conv2d(hidden, self.K * 2, 1)
+            nn.init.zeros_(self.disp_head.weight)
+            nn.init.zeros_(self.disp_head.bias)
         self.ds = int(ds)
         self.airlight = float(airlight)
         # F0, FN, T, med, tau, luma(base)
@@ -658,7 +677,7 @@ class LayeredBimodalFusion(nn.Module):
         # open at step 1.  The cost is the usual dead-unit risk on the negative
         # side, which is acceptable for an opacity: "this layer does not cover
         # this pixel" is a valid answer that needs no gradient.
-        alpha = p[:, :, 0].clamp(0.0, 1.0)
+        alpha = (p[:, :, 0] + self.alpha_init).clamp(0.0, 1.0)
         depth = p[:, :, 1]
         src = p[:, :, 2:4]
 
@@ -676,9 +695,22 @@ class LayeredBimodalFusion(nn.Module):
         # the module would inject exactly the temporal instability TSM exists to
         # remove. The endpoint decision is not lost -- it is the baseline's own
         # job and BFEC's; this stack decides which MODALITY owns which layer.
-        cand = torch.stack([0.5 * (w0 + wn), 0.5 * (i0 + inn)], dim=1)
-        # colour of layer k = the candidate it picked (a gather, not a blend)
-        C = (cand.unsqueeze(1) * pick.unsqueeze(3)).sum(dim=2)    # [B,K,3,H,W]
+        bv, bi = 0.5 * (w0 + wn), 0.5 * (i0 + inn)
+        if self.shift:
+            # per-layer displacement, zero at init (floor preserved) and bounded,
+            # so a layer can pull its colour from where the occluded surface is
+            dm = torch.tanh(self.disp_head(x)) * self.max_shift       # [B,2K,h,w]
+            dm = F.interpolate(dm, size=w0.shape[-2:], mode='bilinear',
+                               align_corners=False).view(
+                w0.shape[0], self.K, 2, *w0.shape[-2:])
+            cand = torch.stack([torch.stack([flow_warp(bv, dm[:, k]),
+                                             flow_warp(bi, dm[:, k])], dim=1)
+                                for k in range(self.K)], dim=1)   # [B,K,2,3,H,W]
+            C = (cand * pick.unsqueeze(3)).sum(dim=2)                 # [B,K,3,H,W]
+        else:
+            cand = torch.stack([bv, bi], dim=1)
+            # colour of layer k = the candidate it picked (a gather, not a blend)
+            C = (cand.unsqueeze(1) * pick.unsqueeze(3)).sum(dim=2)    # [B,K,3,H,W]
 
         order = torch.argsort(depth.detach(), dim=1)              # near -> far
         out = torch.zeros_like(C[:, 0])
@@ -737,7 +769,8 @@ class TriModalTemporal(nn.Module):
 
     def __init__(self, ch: int = 48, layers: int = 4, hidden: int = 32,
                  max_delta: float = 2.0, max_du: float = 1.5, ds: int = 2,
-                 bfec: str = 'v1', bfec_ds: int = 4):
+                 bfec: str = 'v1', bfec_ds: int = 4, bff_shift: bool = False,
+                 max_shift: float = 8.0, bff_alpha: float = 0.0):
         super().__init__()
         # kept so the parent can check, at the first forward, that the module
         # was built for the encoder it is actually being fed.
@@ -753,7 +786,9 @@ class TriModalTemporal(nn.Module):
             raise ValueError('bfec must be v1 or v2, got %r' % (bfec,))
         self.tsm = DualGeodesicTemporal(ch=ch, hidden=hidden, max_du=max_du)
         self.bff = LayeredBimodalFusion(ch=ch, layers=layers, hidden=hidden,
-                                        ds=ds)
+                                        ds=ds, shift=bff_shift,
+                                        max_shift=max_shift,
+                                        alpha_init=bff_alpha)
         self.stats = {}
 
     def correct_flow(self, vis_0, vis_N, ir_0, ir_N, u01, u10,
