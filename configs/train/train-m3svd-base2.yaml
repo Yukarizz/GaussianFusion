@@ -1,0 +1,148 @@
+# ---------------------------------------------------------------------------
+# Naive baseline (the floor every later change has to beat).
+#
+#   out = base + res,   base = maxY(warp(vis,ir)_0 , warp(vis,ir)_N)
+#   base_fuse = maxy    -> base is the max-Y fusion, not a plain average
+#   res_anchor_gauss = false
+#                       -> `base` is the delivered path; the Gaussian render is
+#                          not allowed to bypass it (that would void the floor)
+#   flow_src = rife     -> warp comes from RIFE, not from the trainable SPyNet
+#
+# Loss: ONLY the target match (int + ssim) plus the two per-modality
+# reconstruction auxiliaries.  Every other term is 0 *on purpose* -- the run
+# before this one carried twelve competing regularisers and none of them could
+# be attributed.  Add a term here only with a measured gradient share to
+# justify its weight.
+#
+# Machine-specific paths to check before running:
+#   model.args.rife_onnx            (RIFE ONNX used for the anchor flow)
+#   model.args.searaft_pretrained   (unused when flow_src = rife)
+# ---------------------------------------------------------------------------
+seed: 42
+model:
+  name: gaussian-fusion
+  args:
+    encoder_spec:
+      name: edsr-baseline
+      args:
+        n_resblocks: 8
+        n_feats: 48
+        res_scale: 1
+        scale:
+        - 1
+        no_upsampling: true
+        n_colors: 48
+        rgb_range: 1
+        pretrained_path: null
+    flow_model: spynet
+    searaft_pretrained: /root/autodl-tmp/GaussianFusion/models/weights/Tartan-C-T-TSKH-spring540x960-S.pth
+    spynet_pretrained: sintel-final
+    n_feats: 48
+    freeze_spynet: true
+    occ_threshold: 5.0
+    gaussian_render_mode: motion
+    motion_force_dense: false
+    motion_dense_mode: none
+    full_res_color: false
+    flow_driven_xyz: false
+    occ_fusion: true
+    occ_gamma: 4.0
+    occ_gamma_flow_ref: 10.0
+    motion_window_gain: 4.0
+    motion_window_max: 5
+    motion_window_flow_ref: 20.0
+    aow_penalty: motion_hinge
+    aow_window_cap: 10.0
+    residual_flow: true
+    chroma_from_base: true
+    residual_flow_hidden: 64
+    residual_flow_max: 96.0
+    flow_sup_motion_gain: 2.0
+    flow_sup_motion_ref: 6.0
+    multiscale_offset: true
+    multiscale_offset_levels: 5
+    multiscale_offset_specialized: 2
+    multiscale_offset_hidden: 64
+    multiscale_offset_convs: 3
+    multiscale_offset_max: 16.0
+    multiscale_offset_clamp: soft
+    cov_temperature: 0.0
+    cra_temperature: 0.0
+    color_shift: 0.0
+    min_std_base: 0.5
+    warp_inject: false
+    warp_residual: true
+    flow_src: rife
+    rife_onnx: /home/athena/vfi/rife49.onnx
+    rife_scale: 1.0
+    flow_per_modality: true
+    ir_mid_warp_blend: 0.0
+    vis_mid_from_rife: false
+    ir_mid_from_rife: false
+    res_anchor_gauss: false
+    base_fuse: maxy
+train_dataset:
+  name: m3svd-temporal-fusion
+  args:
+    root_path: ./data/M3SVD
+    split: train
+    vis_modality: visible_Enhance
+    ir_modality: infrared_Enhance
+    n_min: 8
+    n_max: 8
+    scale_min: 1.0
+    scale_max: 1.0
+    patch_size: 320
+    augment: true
+    crop_strategy: motion
+    motion_crop_prob: 0.8
+    resize_crop_prob: 0.0
+    motion_crop_gamma: 32.0
+    motion_crop_downscale: 8
+batch_size: 2
+num_workers: 8
+epochs: 3
+warmup_epochs: 3
+lr: 1.0e-04
+weight_decay: 0
+use_amp: true
+save_every: 1
+val_every: 1
+# ---- Round 42 artefact terms (lambda from measured gradient share) ----
+# share: grid 15.8%, ghost 19.0%, combined 34.7% of the main update
+lambda_grid: 0.0
+lambda_ghost: 0.0
+lambda_int: 1.0
+lambda_ssim: 0.2
+# ---- temporal stability (see temporal_stability.py) ----
+# The residual term is in Y units per frame pair. On the current checkpoint a
+# clean pair scores 0.0021 and a pair carrying 0.03 of independent per-frame
+# noise scores 0.0208, so the weight is set to make flicker expensive rather
+# than to nudge an average.
+lambda_tsr: 0.0
+# Log-ratio Laplacian parity, the anti-blur guard: 0.0009 on a clean pair,
+# 4.9 on a blurred one.
+lambda_sharp: 0.0
+tsr_contrast: 1.0
+tsr_handover: true
+lambda_lap: 0.0
+lambda_color: 0.0
+chroma_reproject: false
+lambda_grad: 0.0
+lambda_temporal: 0.0
+lambda_aux_vis: 0.5
+lambda_aux_ir: 0.5
+lambda_aow: 0
+lambda_edge: 0.0
+lambda_tc: 0.0
+lambda_cov: 0.0
+lambda_flow: 0.0
+lambda_wgrad: 0.0
+lambda_sel: 0.0
+lambda_fres: 0.0
+lambda_anti: 0.0
+edge_gamma: 1.0
+name: m3svd-base2
+head_lr: 5.0e-04
+res_parabola: true
+res_sign_negative: false

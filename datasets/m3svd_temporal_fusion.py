@@ -85,7 +85,9 @@ class M3SVDTemporalFusion(Dataset):
                  patch_size=64, augment=True,
                  crop_strategy='random',
                  motion_crop_prob=0.75, resize_crop_prob=0.15,
-                 motion_crop_gamma=1.0, motion_crop_downscale=4):
+                 motion_crop_gamma=1.0, motion_crop_downscale=4,
+                 ir_motion_weight=0.0, ir_salience=0.0, shared_tau=False,
+                 shared_n=4):
         self.root = Path(root_path) / split
         self.vis_modality = vis_modality
         self.ir_modality = ir_modality
@@ -104,6 +106,23 @@ class M3SVDTemporalFusion(Dataset):
         self.resize_crop_prob = float(resize_crop_prob)
         self.motion_crop_gamma = float(motion_crop_gamma)
         self.motion_crop_downscale = max(1, int(motion_crop_downscale))
+        # Visible-frame motion alone never samples a pedestrian that the smoke
+        # hides: the crop follows whatever moves in the visible pass, and that
+        # object is the smoke, not the person inside it. These two weights add
+        # the infrared evidence to the crop energy.
+        self.ir_motion_weight = float(ir_motion_weight)
+        self.ir_salience = float(ir_salience)
+        # Shared temporal support. At inference a whole 3-frame clip is rendered
+        # from ONE anchor pair, the frames differing only in tau, so that
+        # nothing can flicker between them except the query time. Training has
+        # to see that arrangement, otherwise the two side taus are supervised
+        # only through unrelated anchor pairs and the shared set is never asked
+        # to be responsible for all three frames at once.
+        self.shared_tau = bool(shared_tau)
+        # Window span used when shared_tau is on. Kept separate from n_max so
+        # the slot layout (and therefore the number of samples per epoch) is
+        # unchanged -- only the span of each sampled window shrinks.
+        self.shared_n = int(shared_n)
 
         # Build index: list of (video_id, num_frames)
         self.videos = []
@@ -176,20 +195,58 @@ class M3SVDTemporalFusion(Dataset):
         left = random.randint(0, w - patch_size)
         return self._crop_at(tensors, patch_size, top, left)
 
-    def _motion_energy(self, vis_0, vis_N):
-        """Low-resolution inter-frame motion energy map, shape [h, w].
+    def _motion_energy(self, vis_0, vis_N, ir_0=None, ir_N=None):
+        """Low-resolution crop energy map, shape [h, w].
 
         Frames are average-pooled before differencing so that pixel-level
         texture detail and compression noise cancel out, leaving only the
         structural displacement the crop should cover.
+
+        When `ir_motion_weight` / `ir_salience` are non-zero the infrared pass
+        contributes too:
+
+          ir motion   the person inside the smoke moves even where the visible
+                      difference is flat, because the smoke hides them.
+          ir salience relu(Y_ir - Y_vis) -- thermal-only evidence. This is the
+                      quantity that says "there is something here that the
+                      visible camera cannot see", which is precisely the case a
+                      visible-motion crop is blind to.
+
+        Each term is normalised to mean 1 before weighting so the weights are
+        comparable across clips with different motion scales.
         """
         ds = self.motion_crop_downscale
-        if ds > 1:
-            low_0 = F.avg_pool2d(vis_0.unsqueeze(0), ds, ds).squeeze(0)
-            low_N = F.avg_pool2d(vis_N.unsqueeze(0), ds, ds).squeeze(0)
-        else:
-            low_0, low_N = vis_0, vis_N
-        return (low_0 - low_N).abs().mean(0)
+
+        def _low(x):
+            if ds > 1:
+                return F.avg_pool2d(x.unsqueeze(0), ds, ds).squeeze(0)
+            return x
+
+        low_0, low_N = _low(vis_0), _low(vis_N)
+        e_vis = (low_0 - low_N).abs().mean(0)
+
+        if ir_0 is None or ir_N is None or (
+                self.ir_motion_weight == 0.0 and self.ir_salience == 0.0):
+            return e_vis
+
+        li_0, li_N = _low(ir_0), _low(ir_N)
+        e_ir = (li_0 - li_N).abs().mean(0)
+
+        # Single-channel infrared needs no luma conversion; a 3-channel one is
+        # averaged, which is close enough for a crop heuristic.
+        y_vis = (0.299 * low_0[0] + 0.587 * low_0[1] + 0.114 * low_0[2])
+        y_ir = li_0.mean(0)
+        e_sal = (y_ir - y_vis).clamp(min=0)
+
+        def _nrm(x):
+            m = x.mean()
+            if not torch.isfinite(m) or m <= 0:
+                return torch.zeros_like(x)
+            return x / m
+
+        return (_nrm(e_vis)
+                + self.ir_motion_weight * _nrm(e_ir)
+                + self.ir_salience * _nrm(e_sal))
 
     def _motion_crop_topleft(self, energy, patch_size):
         """Sample a crop location with weight proportional to window motion energy.
@@ -286,7 +343,8 @@ class M3SVDTemporalFusion(Dataset):
 
         top, left = None, None
         if strategy == 'motion':
-            energy = self._motion_energy(tensors[0], tensors[2])
+            energy = self._motion_energy(tensors[0], tensors[2],
+                                         tensors[1], tensors[3])
             coords = self._motion_crop_topleft(energy, ps)
             if coords is not None:
                 top, left = coords
@@ -314,20 +372,33 @@ class M3SVDTemporalFusion(Dataset):
         video_id, n_frames = self.videos[video_idx]
 
         # Random interval N within the slot (window span <= slot span).
-        N = random.randint(self.n_min, self.n_max)
+        if self.shared_tau:
+            N = max(2, min(self.shared_n, self.n_max))
+        else:
+            N = random.randint(self.n_min, self.n_max)
 
         # Random start frame (1-indexed) such that window [i, i+N] stays inside
         # [slot_start, slot_start + n_max].
         i = random.randint(slot_start, slot_start + self.n_max - N)
 
-        # Random intermediate frame
-        k = random.randint(1, N - 1)
+        if self.shared_tau:
+            # Quarter points of the window: tau = 1/4, 1/2, 3/4 (for N = 4,
+            # exactly the three query times used at inference). k maps to the
+            # centre frame, k2/k3 to the two side frames of the clip.
+            ks = sorted({max(1, N // 4), max(1, N // 2), max(1, (3 * N) // 4)})
+            while len(ks) < 3:            # N = 2 degenerates; keep it legal
+                ks.append(min(N - 1, ks[-1] + 1))
+            k3, k, k2 = ks[0], ks[1], ks[2]
+        else:
+            k = random.randint(1, N - 1)
+            # Neighbouring instant for the temporal-consistency loss. k2 also
+            # maps to a REAL ground-truth frame, so the temporal difference
+            # target is measured, not fabricated.
+            k2 = k + 1 if k + 1 <= N - 1 else k - 1
+            k3 = None
         tau = k / N
-        # Neighbouring instant for the temporal-consistency loss. k2 also maps
-        # to a REAL ground-truth frame, so the temporal difference target is
-        # measured, not fabricated.
-        k2 = k + 1 if k + 1 <= N - 1 else k - 1
         tau2 = k2 / N
+        tau3 = (k3 / N) if k3 is not None else None
 
         # Random spatial scale
         scale_h = random.uniform(self.scale_min, self.scale_max)
@@ -342,15 +413,22 @@ class M3SVDTemporalFusion(Dataset):
         ir_gt = self._load_frame(self.ir_modality, video_id, i + k)
         vis_gt2 = self._load_frame(self.vis_modality, video_id, i + k2)
         ir_gt2 = self._load_frame(self.ir_modality, video_id, i + k2)
+        if k3 is not None:
+            vis_gt3 = self._load_frame(self.vis_modality, video_id, i + k3)
+            ir_gt3 = self._load_frame(self.ir_modality, video_id, i + k3)
 
         # Spatial sampling at GT resolution (same window for all frames).
         # Biased towards moving content: a uniformly random 224x224 window on
         # 480x640 frames covers only ~16% of the scene, while fewer than 3% of
         # pixels move, so uniform cropping lands on static background most of
         # the time and the model rarely sees the large motion it is judged on.
-        vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2 = self._spatial_sample(
-            [vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2]
-        )
+        frames = [vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2]
+        if k3 is not None:
+            frames += [vis_gt3, ir_gt3]
+        frames = self._spatial_sample(frames)
+        vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2 = frames[:8]
+        if k3 is not None:
+            vis_gt3, ir_gt3 = frames[8], frames[9]
 
         # Downsample anchor inputs by scale factor to create LR inputs
         # GT stays at patch_size; model must super-resolve from LR back to patch_size
@@ -364,11 +442,15 @@ class M3SVDTemporalFusion(Dataset):
 
         # Augmentation
         if self.augment:
-            vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2 = self._augment(
-                vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2
-            )
+            frames = [vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2]
+            if k3 is not None:
+                frames += [vis_gt3, ir_gt3]
+            frames = self._augment(*frames)
+            vis_0, ir_0, vis_N, ir_N, vis_gt, ir_gt, vis_gt2, ir_gt2 = frames[:8]
+            if k3 is not None:
+                vis_gt3, ir_gt3 = frames[8], frames[9]
 
-        return {
+        out = {
             'vis_anchor0': vis_0,
             'ir_anchor0': ir_0,
             'vis_anchor1': vis_N,
@@ -383,3 +465,8 @@ class M3SVDTemporalFusion(Dataset):
             'video_id': video_id,
             'frame_info': f"{i},{i+N},{i+k},{N}",
         }
+        if k3 is not None:
+            out['vis_gt3'] = vis_gt3
+            out['ir_gt3'] = ir_gt3
+            out['tau3'] = torch.tensor(tau3, dtype=torch.float32)
+        return out

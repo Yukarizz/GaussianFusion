@@ -42,3 +42,6 @@ results_viz/
 /f_*.png
 /zoom_*.png
 /gauss_*.png
+
+# Editor backup left by the athena patcher
+*.athena_bak

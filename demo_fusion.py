@@ -56,7 +56,16 @@ def load_model(model_path, config_path, device):
     if config_path:
         with open(config_path, 'r') as f:
             config = yaml.safe_load(f)
-        model = models.make(config['model']).to(device)
+        _mc = config['model'].setdefault('args', {})
+        if config.get('res_sign_negative'):
+            _mc['res_sign_negative'] = True
+        model = models.make(config['model'])
+        # Same top-level switch as train.make_model: the parabolic residual is
+        # part of the parameterisation, not of the checkpoint, so eval/render
+        # must enable it or the head silently reverts to the linear form.
+        if config.get('res_parabola') and hasattr(model, 'flow_residual_head'):
+            model.flow_residual_head.parabolic = True
+        model = model.to(device)
     else:
         model = models.make({
             'name': 'gaussian-fusion',

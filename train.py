@@ -31,6 +31,11 @@ import datasets
 from utils import Averager, Timer, time_text, set_log_path, log
 import kornia
 
+from temporal_stability import (
+    TemporalStabilityLoss, contrast_weight, fusion_target,
+    handover_gate,
+)
+
 def is_main_process():
     return not dist.is_initialized() or dist.get_rank() == 0
 
@@ -195,8 +200,12 @@ class FusionLoss(nn.Module):
                  lambda_fres=0.0, lambda_ar=0.0,
                  lambda_mask=0.0, mask_tau=0.01, lambda_bin=0.0,
                  lambda_tvm=0.0, lambda_census=0.0, lambda_ghost=0.0,
-                 lambda_ssim=0.0):
+                 lambda_ssim=0.0, lambda_side=0.0,
+                 lambda_tsr=0.0, lambda_sharp=0.0, tsr_contrast=1.0,
+                 tsr_handover=True, chroma_reproject=False, lambda_grid=0.0):
         super().__init__()
+        self.chroma_reproject = bool(chroma_reproject)
+        self.lambda_grid = float(lambda_grid)
         self.lambda_int = lambda_int
         self.lambda_lap = float(lambda_lap)
         self.lambda_color = lambda_color  # 色彩损失权重
@@ -229,6 +238,17 @@ class FusionLoss(nn.Module):
         # blurring away. SSIM compares local mean/variance/covariance, so a
         # half-transparent double exposure is charged at full strength.
         self.lambda_ssim = float(lambda_ssim)
+        # Shared-support supervision: the two side frames of the clip are
+        # rendered from the same anchor pair as the centre frame, at tau 1/4
+        # and 3/4, and charged with the same reconstruction objective.
+        self.lambda_side = float(lambda_side)
+        # Temporal stability: how our *error* changes between two renders of the
+        # same anchor pair, weighted towards visible structure, plus a Laplacian
+        # energy parity guard that charges softening the output to buy stability.
+        self.tsr = TemporalStabilityLoss(w_residual=lambda_tsr,
+                                         w_sharp=lambda_sharp,
+                                         contrast_gamma=tsr_contrast,
+                                         handover=tsr_handover)
         # Opacity binarization regularizer: punishes "in-between" per-Gaussian
         # alpha. An ambiguous alpha is what makes a moving object render as a
         # weighted average of itself and the background (semi-transparent
@@ -257,6 +277,7 @@ class FusionLoss(nn.Module):
 
     def forward(self, fused, vis_gt, ir_gt, temporal_loss=None, aux_outputs=None,
                 aow_loss=None, fused2=None, vis_gt2=None, ir_gt2=None,
+                tsr_pair=None,
                 cov_loss=None, flow_loss=None, blend_ref=None,
                 ghost_ref=None,
                 warp_pair=None, fres_loss=None, ar_pair=None,
@@ -271,6 +292,15 @@ class FusionLoss(nn.Module):
         # 1. 强度损失 (Intensity Loss) & 色彩损失 (Color Loss)
         # ==========================================
         # 使用 kornia 将 RGB 转换到 YCbCr 色彩空间
+        if self.chroma_reproject:
+            # Keep the predicted luminance, take chroma from the visible frame.
+            # Matches Eq.(1), fix_chroma.py, and every released fusion baseline.
+            with torch.no_grad():
+                _v = kornia.color.rgb_to_ycbcr(vis_gt)
+            _f = kornia.color.rgb_to_ycbcr(fused)
+            fused = kornia.color.ycbcr_to_rgb(
+                torch.cat([_f[:, 0:1, :, :], _v[:, 1:3, :, :]], dim=1)
+            ).clamp(0.0, 1.0)
         fused_ycbcr = kornia.color.rgb_to_ycbcr(fused)
         vis_ycbcr = kornia.color.rgb_to_ycbcr(vis_gt)
         
@@ -327,6 +357,27 @@ class FusionLoss(nn.Module):
         # 综合计算
         # ==========================================
         loss_lap = self.lap_loss(fused_y, target_int)
+
+        # One-sided anti-grid term: penalise only checker energy ABOVE the
+        # target's own level, so real edge detail is never charged.
+        loss_grid = fused.new_tensor(0.0)
+        if self.lambda_grid > 0:
+            def _checker(y):
+                # 2x2 diagonal difference at (i,j): (ul - ur - dl + dr)/2.
+                # The four taps must be the four NEIGHBOURS of one 2x2 cell:
+                # a period-2 checkerboard then gives |r| = its amplitude.
+                # (Taking the two outer diagonal taps at distance 2 instead
+                # makes every term share the same phase and r collapses to 0 --
+                # that kernel is blind to exactly the artefact we want to kill.)
+                ul = y[:, :, :-1, :-1]
+                ur = y[:, :, :-1, 1:]
+                dl = y[:, :, 1:, :-1]
+                dr = y[:, :, 1:, 1:]
+                return (ul - ur - dl + dr) * 0.5
+            with torch.no_grad():
+                _rt = _checker(target_int).abs()
+            loss_grid = torch.relu(_checker(fused_y).abs() - _rt).mean()
+
         loss_census = fused.new_tensor(0.0)
         if self.lambda_census > 0:
             # On the luminance plane only: chroma carries no structure the
@@ -362,6 +413,7 @@ class FusionLoss(nn.Module):
             loss_ghost = (torch.relu(e * g_dir) ** 2).mean()
         total = (self.lambda_int * loss_int +
                  self.lambda_lap * loss_lap +
+                 self.lambda_grid * loss_grid +
                  self.lambda_census * loss_census +
                  self.lambda_ghost * loss_ghost +
                  self.lambda_color * loss_color +
@@ -564,9 +616,25 @@ class FusionLoss(nn.Module):
 
         total = total + self.lambda_edge * loss_edge
 
+        # ---- Temporal stability of the fusion output ----
+        # Two renders of one anchor pair sit one frame apart, so the scene's own
+        # motion cancels exactly when compared as residuals; no flow is needed
+        # and a wrong flow cannot leak in. See temporal_stability.py.
+        loss_tsr = fused.new_tensor(0.0)
+        loss_sharp = fused.new_tensor(0.0)
+        if tsr_pair is not None and self.tsr.enabled:
+            tsr_total, tsr_parts = self.tsr(
+                tsr_pair['frame_a'], tsr_pair['frame_b'],
+                tsr_pair['target_a'], tsr_pair['target_b'],
+                gate=tsr_pair.get('gate'), weights=tsr_pair.get('weights'))
+            total = total + tsr_total
+            loss_tsr = tsr_parts['loss_tsr']
+            loss_sharp = tsr_parts['loss_sharp']
+
         return total, {
             'loss_int': loss_int.item(),
             'loss_lap': loss_lap.item(),
+            'loss_grid': loss_grid.detach().item(),
             'loss_census': loss_census.detach().item(),
             'loss_ghost': loss_ghost.detach().item(),
             'loss_color': loss_color.item(),
@@ -574,6 +642,8 @@ class FusionLoss(nn.Module):
             'loss_ssim': loss_ssim.detach().item(),
             'loss_temporal': temporal_loss.detach().item(),
             'loss_tc': loss_tc.detach().item(),
+            'loss_tsr': loss_tsr.detach().item(),
+            'loss_sharp': loss_sharp.detach().item(),
             'loss_aux_vis': loss_aux_vis.detach().item(),
             'loss_aux_ir': loss_aux_ir.detach().item(),
             'loss_aow': loss_aow.detach().item(),
@@ -732,7 +802,15 @@ def make_data_loader(config, tag='train'):
 
 def make_model(config):
     """Create model from config."""
+    _mc = config['model'].setdefault('args', {})
+    if config.get('res_sign_negative'):
+        _mc['res_sign_negative'] = True
     model = models.make(config['model'])
+    # Top-level flag so the model dict stays exactly as upstream expects.
+    if config.get('res_parabola') and hasattr(model, 'flow_residual_head'):
+        model.flow_residual_head.parabolic = True
+        print('  residual flow: parabolic parameterisation '
+              'res = tau*(1-tau)*q')
     return model
 
 
@@ -760,6 +838,9 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
         'loss_wgrad': Averager(),
         'loss_sel': Averager(),
         'loss_fres': Averager(),
+        'loss_tsr': Averager(),
+        'loss_sharp': Averager(),
+        'loss_grid': Averager(),
     }
 
     use_amp = scaler is not None
@@ -777,6 +858,9 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
         tau2 = batch['tau2'].to(device, non_blocking=True) if 'tau2' in batch else None
         vis_gt2 = batch['vis_gt2'].to(device, non_blocking=True) if 'vis_gt2' in batch else None
         ir_gt2 = batch['ir_gt2'].to(device, non_blocking=True) if 'ir_gt2' in batch else None
+        vis_gt3 = batch['vis_gt3'].to(device, non_blocking=True) if 'vis_gt3' in batch else None
+        ir_gt3 = batch['ir_gt3'].to(device, non_blocking=True) if 'ir_gt3' in batch else None
+        tau3 = batch['tau3'].to(device, non_blocking=True) if 'tau3' in batch else None
 
         # Forward with AMP (pass full tau tensor for per-sample temporal blending)
         raw_model = model.module if dist.is_initialized() else model
@@ -806,10 +890,23 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
             # Second render at the neighbouring tau. get_aux_outputs() returned
             # the dict object of the first pass, and the next forward rebinds
             # self._aux_outputs, so the reference above stays valid.
-            if criterion.lambda_tc > 0 and tau2 is not None:
+            if (criterion.lambda_tc > 0 or criterion.tsr.enabled) and tau2 is not None:
                 fused2 = model(vis_0, ir_0, vis_N, ir_N, scale=scale, tau=tau2)
             else:
                 fused2 = None
+
+            # Temporal-stability pair: the same anchor pair rendered at two
+            # neighbouring taus, against the two matching fusion targets.
+            tsr_pair = None
+            if criterion.tsr.enabled and fused2 is not None and vis_gt2 is not None:
+                tsr_pair = {
+                    'frame_a': fused, 'frame_b': fused2,
+                    'target_a': fusion_target(vis_gt, ir_gt),
+                    'target_b': fusion_target(vis_gt2, ir_gt2),
+                }
+                if criterion.tsr.handover:
+                    tsr_pair['gate'] = handover_gate(vis_gt, ir_gt,
+                                                     vis_gt2, ir_gt2)
 
             # Opacity regularizer must be read AFTER the last forward pass,
             # because every forward() resets the accumulator.
@@ -890,7 +987,53 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                                        ar_pair=ar_pair,
                                        mask_map=mask_map,
                                        blend_ref=blend_ref,
-                                       ghost_ref=ghost_ref)
+                                       ghost_ref=ghost_ref,
+                                       tsr_pair=tsr_pair)
+
+            # ---- shared-support supervision -------------------------------
+            # One anchor pair, three query times. At inference the whole 3-frame
+            # clip is rendered from a single Gaussian set, so nothing can differ
+            # between its frames except tau. Supervising only the centre frame
+            # leaves the two side taus free, and the clip's coherence then rests
+            # on the arrangement rather than on the weights. Both side taus ride
+            # in one forward, so this costs two forward-equivalents.
+            if vis_gt3 is not None and criterion.lambda_side > 0:
+                vb = torch.cat([vis_0, vis_0], dim=0)
+                ib = torch.cat([ir_0, ir_0], dim=0)
+                fused_s = model(vb, ib, vb, ib,
+                                scale=torch.cat([scale, scale], dim=0),
+                                tau=torch.cat([tau3, tau2], dim=0))
+                fused_s = fused_s[0] if isinstance(fused_s, tuple) else fused_s
+                vg_s = torch.cat([vis_gt3, vis_gt2], dim=0)
+                ig_s = torch.cat([ir_gt3, ir_gt2], dim=0)
+                fs_ycc = kornia.color.rgb_to_ycbcr(fused_s)
+                vg_ycc = kornia.color.rgb_to_ycbcr(vg_s)
+                tgt_s = torch.max(vg_ycc[:, 0:1], ig_s[:, 0:1])
+                side = (criterion.lambda_int * criterion.l1(fs_ycc[:, 0:1], tgt_s)
+                        + criterion.lambda_color * criterion.l1(fs_ycc[:, 1:], vg_ycc[:, 1:]))
+                if criterion.lambda_ssim > 0:
+                    tgt_rgb_s = kornia.color.ycbcr_to_rgb(
+                        torch.cat([tgt_s, vg_ycc[:, 1:]], dim=1)).clamp(0.0, 1.0)
+                    side = side + criterion.lambda_ssim * criterion.ssim_loss(
+                        fused_s.clamp(0.0, 1.0), tgt_rgb_s)
+                loss = loss + criterion.lambda_side * side
+                if global_step == 0 and is_main_process() and tsr_pair is not None:
+                    print('  tsr: residual=%.5f sharp=%.5f  w=%s/%s total=%.4f'
+                          % (criterion.tsr(frame_a=tsr_pair['frame_a'],
+                                           frame_b=tsr_pair['frame_b'],
+                                           target_a=tsr_pair['target_a'],
+                                           target_b=tsr_pair['target_b'],
+                                           gate=tsr_pair.get('gate'))[1]['loss_tsr'],
+                             criterion.tsr(frame_a=tsr_pair['frame_a'],
+                                           frame_b=tsr_pair['frame_b'],
+                                           target_a=tsr_pair['target_a'],
+                                           target_b=tsr_pair['target_b'],
+                                           gate=tsr_pair.get('gate'))[1]['loss_sharp'],
+                             criterion.tsr.w_residual, criterion.tsr.w_sharp,
+                             float(loss)))
+                if global_step == 0 and is_main_process():
+                    print('  side-tau: taus=%s loss=%.4f'
+                          % (torch.cat([tau3, tau2]).tolist(), float(side)))
 
         # Skip step if loss is NaN/Inf or spikes too far above EMA
         cur_loss = loss.item()
@@ -921,6 +1064,10 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
     
         # wandb per-step logging
         global_step += 1
+        _ms = int(os.environ.get('MAX_STEPS', '0') or 0)
+        if _ms and global_step >= _ms:
+            print('  [MAX_STEPS] reached %d, stopping' % _ms)
+            break
         if global_step % 50 == 0 and is_main_process():
             log_dict = {
                 'train/loss_total': loss_dict['loss_total'],
@@ -955,6 +1102,8 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
             color=f'{loss_dict["loss_color"]:.4f}',
             grad=f'{loss_dict["loss_grad"]:.4f}',
             tc=f'{loss_dict["loss_tc"]:.4f}',
+            tsr=f'{loss_dict["loss_tsr"]:.5f}',
+            sharp=f'{loss_dict["loss_sharp"]:.5f}',
             temp=f'{loss_dict["loss_temporal"]:.4f}',
             aux_v=f'{loss_dict["loss_aux_vis"]:.4f}',
             aux_i=f'{loss_dict["loss_aux_ir"]:.4f}',
@@ -1154,6 +1303,19 @@ def main():
 
     # Model
     model = make_model(config).to(device)
+    _fe = config.get('freeze_except')
+    if _fe:
+        _keep = list(_fe) if isinstance(_fe, (list, tuple)) else [_fe]
+        _n_tr = _n_fr = 0
+        for _nm, _p in model.named_parameters():
+            if any(k in _nm for k in _keep):
+                _p.requires_grad_(True)
+                _n_tr += _p.numel()
+            else:
+                _p.requires_grad_(False)
+                _n_fr += _p.numel()
+        print('  freeze_except=%s -> trainable %.3fM / frozen %.2fM'
+              % (_keep, _n_tr / 1e6, _n_fr / 1e6))
     if dist.is_initialized():
         # 这个模型在一次 forward 里会反复调用同一批模块（encoder 跑 16 次：多个 tau
         # 分支；multiscale offset 头跨层共享）。DDP 默认 reducer 每次使用都会把
@@ -1246,13 +1408,20 @@ def main():
         lambda_census=config.get('lambda_census', 0.0),
         lambda_ghost=config.get('lambda_ghost', 0.0),
         lambda_ssim=config.get('lambda_ssim', 0.0),
+        lambda_side=config.get('lambda_side', 0.0),
+        lambda_tsr=config.get('lambda_tsr', 0.0),
+        lambda_sharp=config.get('lambda_sharp', 0.0),
+        tsr_contrast=config.get('tsr_contrast', 1.0),
+        tsr_handover=config.get('tsr_handover', True),
+        chroma_reproject=config.get('chroma_reproject', False),
+        lambda_grid=config.get('lambda_grid', 0.0),
     )
     if is_main_process():
         log('Loss weights: '
             f'lambda_int={criterion.lambda_int}, '
             f'lambda_color={criterion.lambda_color}, '
             f'lambda_grad={criterion.lambda_grad}, '
-            f'lambda_ssim={criterion.lambda_ssim}, '
+            f'lambda_ssim={criterion.lambda_ssim}, lambda_side={criterion.lambda_side}, '
             f'lambda_temporal={criterion.lambda_temporal}, '
             f'lambda_aux_vis={criterion.lambda_aux_vis}, '
             f'lambda_aux_ir={criterion.lambda_aux_ir}, '
@@ -1260,7 +1429,9 @@ def main():
             f'lambda_cov={criterion.lambda_cov}, '
             f'lambda_flow={criterion.lambda_flow}, '
             f'lambda_ar={criterion.lambda_ar}, '
-            f'lambda_tc={criterion.lambda_tc}')
+            f'lambda_tc={criterion.lambda_tc}, '
+            f'lambda_tsr={criterion.tsr.w_residual}, '
+            f'lambda_sharp={criterion.tsr.w_sharp}')
 
     # Warm start: weights only, epoch counter and LR schedule stay fresh.
     if args.init_weights:
