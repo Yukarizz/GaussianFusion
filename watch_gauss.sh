@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Score every checkpoint the Gaussian-render run produces, on GPU 1 so the
 # training on GPU 0 is not disturbed.
-cd /home/zeyang/code/GaussianFusion
-source /opt/anaconda3/etc/profile.d/conda.sh
+cd /home/athena/code/GaussianFusion
+source /home/athena/miniconda3/etc/profile.d/conda.sh
 set +u
 conda activate gaussianfusion
 set -u

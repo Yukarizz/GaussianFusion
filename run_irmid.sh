@@ -8,8 +8,8 @@ set -e
 exec 9>/tmp/run_irmid.lock
 flock -n 9 || { echo "another run_irmid is already active"; exit 1; }
 
-cd /home/zeyang/code/GaussianFusion
-source /opt/anaconda3/etc/profile.d/conda.sh
+cd /home/athena/code/GaussianFusion
+source /home/athena/miniconda3/etc/profile.d/conda.sh
 set +u
 conda activate gaussianfusion
 set -u

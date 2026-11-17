@@ -2,7 +2,7 @@
 # 在服务器上编译安装 gsplat（2D Gaussian 版本，匹配 GaussianFusion 项目）
 set -e
 E=/home/zeyang/.conda/envs/gaussianfusion
-SRC=/home/zeyang/code/gsplat
+SRC=/home/athena/code/gsplat
 
 export CUDA_HOME="$E"
 export PATH="$E/bin:$PATH"

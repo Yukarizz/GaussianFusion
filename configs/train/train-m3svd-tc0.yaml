@@ -55,7 +55,7 @@ model:
     warp_inject: false
     warp_residual: true
     flow_src: rife
-    rife_onnx: /home/zeyang/vfi/rife49.onnx
+    rife_onnx: /home/athena/vfi/rife49.onnx
     rife_scale: 0.5
     flow_per_modality: true
     ir_mid_warp_blend: 1.0

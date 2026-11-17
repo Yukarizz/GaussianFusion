@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Score each epoch as it lands, on GPU 1, so the trainer on GPU 0 is untouched.
 # If an eval fails (GPU 1 is also shared), nothing is recorded and it retries.
-cd /home/zeyang/code/GaussianFusion
-source /opt/anaconda3/etc/profile.d/conda.sh
+cd /home/athena/code/GaussianFusion
+source /home/athena/miniconda3/etc/profile.d/conda.sh
 set +u
 conda activate gaussianfusion
 set -u

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Score every epoch as soon as it lands, on GPU 1, so the trainer on GPU 0 is
 # never disturbed. Stops when the trainer releases its lock.
-cd /home/zeyang/code/GaussianFusion
-source /opt/anaconda3/etc/profile.d/conda.sh
+cd /home/athena/code/GaussianFusion
+source /home/athena/miniconda3/etc/profile.d/conda.sh
 set +u
 conda activate gaussianfusion
 set -u
