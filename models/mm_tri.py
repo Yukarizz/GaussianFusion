@@ -99,6 +99,20 @@ def _ds(x: torch.Tensor, f: int) -> torch.Tensor:
     return F.interpolate(x, scale_factor=1.0 / f, mode='area')
 
 
+def _ds_flow(u: torch.Tensor, f: int) -> torch.Tensor:
+    """Downsample a DISPLACEMENT field, magnitudes included.
+
+    `_ds` only resamples; a flow is a displacement in pixels, so at 1/f
+    resolution the same motion is 1/f pixels.  Forgetting that factor makes
+    every warp in the certificate tree move 2-4x too far, which is exactly the
+    kind of error that turns a certificate into noise.  (The rest of the repo
+    gets this right by hand: see the flow rescaling in gaussian_fusion.py.)
+    """
+    if f <= 1:
+        return u
+    return F.interpolate(u, scale_factor=1.0 / f, mode='area') / f
+
+
 # ---------------------------------------------------------------------------
 # Module 1 -- BFEC
 # ---------------------------------------------------------------------------
@@ -195,7 +209,8 @@ class BidirFlowCorrector(nn.Module):
 
         f = self.ds
         inp, _ = self.certificates(
-            _ds(u01, f), _ds(u10, f), _ds(a01, f), _ds(e_vis, f), _ds(e_ir, f))
+            _ds_flow(u01, f), _ds_flow(u10, f), _ds_flow(a01, f),
+            _ds(e_vis, f), _ds(e_ir, f))
 
         t = tau.reshape(-1, 1, 1, 1).to(inp.dtype)
         env = 4.0 * t * (1.0 - t)
@@ -329,7 +344,7 @@ class BidirEvidenceCorrector(nn.Module):
 
         # legacy output, unchanged (the layer stack still consumes it)
         with torch.no_grad():
-            ua, ub = _ds(u01, f), _ds(u10, f)
+            ua, ub = _ds_flow(u01, f), _ds_flow(u10, f)
             r0 = (ua + flow_warp(ub, ua)).norm(dim=1, keepdim=True)
             rn = (ub + flow_warp(ua, ub)).norm(dim=1, keepdim=True)
             asym = (r0 - rn).abs() / (r0 + rn + 1e-3)
@@ -343,7 +358,7 @@ class BidirEvidenceCorrector(nn.Module):
             e0i, eNi = self.evidence(y0i), self.evidence(yNi)
 
             us, vs = ua, ub                      # visible pair, ds-grid pixels
-            i01s, i10s = _ds(i01, f), _ds(i10, f)
+            i01s, i10s = _ds_flow(i01, f), _ds_flow(i10, f)
 
             # Two axes, and they must not be mixed into one average.
             #
