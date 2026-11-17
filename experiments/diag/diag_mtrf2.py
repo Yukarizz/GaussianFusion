@@ -213,7 +213,8 @@ def main():
                         color='#ffb08a')
         ax.set_xticks(range(5))
         ax.set_xticklabels(['q1', 'q2', 'q3', 'q4', 'q5'], fontsize=8)
-        ax.set_ylim(0, 1)
+        ax.set_ylim(0.55, 1.0)
+        ax.axhline(0.789, color="#6c727d", ls=":", lw=1.0, zorder=1)
         ax.set_ylabel('mean oracle alpha* per quintile', fontsize=8.4)
         rho = np.mean([r['rho_' + key] for r in rows])
         ax.set_title('%s\nmean Spearman %+.3f' % (title, rho), fontsize=9.2,
