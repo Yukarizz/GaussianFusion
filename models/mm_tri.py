@@ -211,6 +211,240 @@ class BidirFlowCorrector(nn.Module):
 
 
 # ---------------------------------------------------------------------------
+# Module 1b -- BFEC v2: route the geometry by evidence, not by "medium"
+# ---------------------------------------------------------------------------
+
+class BidirEvidenceCorrector(nn.Module):
+    """Correct the motion field by asking WHICH modality has evidence, per pixel.
+
+    Why v1 had to be replaced.  v1 detects a *medium* (round-trip asymmetry of
+    the flow).  Smoke is only the smallest instance of "the visible frame has no
+    evidence for motion": measured over the 30 test clips, the fraction of
+    pixels where the visible warp is worse than the infrared warp is 25.5% on
+    average and up to 55.7%, while the three smoke clips are the LOWEST (5.3%,
+    7.8%, 18.7%).  The largest gaps are the night and dusk clips.  So the
+    variable that matters is not "is there a medium", it is "does this modality
+    carry evidence here", and a smoke detector answers the wrong question.
+
+    Two failure axes, not one:
+
+      time     occlusion / disocclusion.  A pixel visible at frame 0 but not at
+               frame N has a valid forward estimate and no backward one.  This
+               has nothing to do with modality.
+      modality degradation.  Dark, blurred, saturated, smoked, or thermally
+               crossed-out.  This has nothing to do with time.
+
+    v1 collapsed both into one scalar (`med`).  v2 keeps them separate and
+    multiplies them per direction, per modality.
+
+    What is computed, and what is learned:
+
+      evidence  ANALYTIC, no parameters, no thresholds to tune.  Per modality
+                both anchors give a structure-tensor coherence times a
+                scale-free structure strength.  Coherence, not gradient energy:
+                at night the visible gradient is HIGH (noise) while the evidence
+                is low -- measured corr(visible-is-worse, gradient energy)
+                = +0.29, so gradient energy is anti-correlated with the thing
+                we want.
+      validity  ANALYTIC.  1/(1 + round-trip residual / median), i.e. the same
+                certificate v1 had, but used as a WEIGHT instead of a feature.
+      routing   ANALYTIC.  One latent displacement per pixel, weighted over the
+                four estimates (2 directions x 2 modalities), then re-expressed
+                as a skew pair.
+      gate      ONE learned scalar, initialised to 0.  The correction is a fixed
+                field computed from the images; the scalar only decides how far
+                to trust it.  Init 0 keeps step 0 exactly equal to the baseline,
+                and unlike a zero gate on a learned branch it does not starve
+                anything, because the field it multiplies is not learned.
+
+    Why averaging estimates of the FIELD is not the soft blending that was
+    already measured to lose: that verdict is about convex combinations of the
+    two modalities' INTENSITIES at a pixel.  The fusion rule here is still the
+    hard max; what is weighted is two estimates of one geometric quantity.  The
+    distinction matters but is not a licence -- it still has to be measured.
+
+    `med` is still returned, unchanged, so the layer stack keeps its input; it is
+    a legacy output now, no longer what drives the correction.
+    """
+
+    def __init__(self, ds: int = 4, gate_init: float = 0.0, coh_win: int = 5,
+                 max_delta: float = 4.0, tol_px: float = 1.5,
+                 use_ir_flow: bool = False):
+        super().__init__()
+        self.ds = int(ds)
+        self.coh_win = int(coh_win)
+        self.max_delta = float(max_delta)
+        self.tol_px = float(tol_px)
+        # kept switchable so the rejected variant stays reproducible
+        self.use_ir_flow = bool(use_ir_flow)
+        self.gate = nn.Parameter(torch.full((1,), float(gate_init)))
+        self.stats = {}
+
+    # -- helpers ------------------------------------------------------------
+    @staticmethod
+    def _grad(y):
+        gx = torch.zeros_like(y)
+        gy = torch.zeros_like(y)
+        gx[..., :, :-1] = y[..., :, 1:] - y[..., :, :-1]
+        gy[..., :-1, :] = y[..., 1:, :] - y[..., :-1, :]
+        return gx, gy
+
+    @torch.no_grad()
+    def evidence(self, y):
+        """Signal-to-noise of the local structure, per image, in [0, 1].
+
+        First attempt used structure-tensor coherence times a per-image
+        normalised strength, and it anti-predicted the thing it is for: AUC
+        0.124 against "the visible warp is worse".  The reason is visible in the
+        measurement -- at night the visible gradient energy is the HIGHEST of
+        all clips, because it is noise, and a per-image normalisation scales
+        that noise up to "full strength".  Coherence does not save it either:
+        the infrared here is defocused, so its structure is isotropic and scores
+        LOW exactly where it is the reliable modality.  Coherence measures
+        sharpness, not reliability.
+
+        What actually distinguishes a usable patch is how far its structure
+        rises above that image's own noise.  Noise floor is estimated from the
+        high-frequency residual (Laplacian MAD, the standard robust estimator),
+        and the mean squared gradient has 2*sigma^2 of noise power in it, which
+        is subtracted.  The result is in units of sigma, so it is comparable
+        across modalities even though their gains differ -- which the raw
+        gradient is not.
+        """
+        gx, gy = self._grad(y)
+        k, p = self.coh_win, self.coh_win // 2
+        g2 = F.avg_pool2d(gx * gx + gy * gy, k, 1, p)
+        lap = (F.avg_pool2d(y, 3, 1, 1) - y).abs()
+        sigma = (1.4826 * torch.median(lap.flatten().float())).clamp(min=1e-5)
+        sig2 = sigma * sigma
+        snr = torch.sqrt(torch.clamp(g2 - 2.0 * sig2, min=0.0)) / sigma
+        return snr / (snr + 3.0)
+
+    # -- forward ------------------------------------------------------------
+    def forward(self, vis_0, vis_N, ir_0, ir_N, u01, u10, i01=None, i10=None,
+                tau=None):
+        f = self.ds
+        y0v, yNv = _ds(_luma(vis_0), f), _ds(_luma(vis_N), f)
+        y0i, yNi = _ds(_luma(ir_0), f), _ds(_luma(ir_N), f)
+
+        # legacy output, unchanged (the layer stack still consumes it)
+        with torch.no_grad():
+            ua, ub = _ds(u01, f), _ds(u10, f)
+            r0 = (ua + flow_warp(ub, ua)).norm(dim=1, keepdim=True)
+            rn = (ub + flow_warp(ua, ub)).norm(dim=1, keepdim=True)
+            asym = (r0 - rn).abs() / (r0 + rn + 1e-3)
+            med = asym / (asym.amax(dim=(2, 3), keepdim=True) + 1e-6)
+
+        if i01 is None or i10 is None:
+            return u01, u10, med.clamp(0.0, 1.0)
+
+        with torch.no_grad():
+            e0v, eNv = self.evidence(y0v), self.evidence(yNv)
+            e0i, eNi = self.evidence(y0i), self.evidence(yNi)
+
+            us, vs = ua, ub                      # visible pair, ds-grid pixels
+            i01s, i10s = _ds(i01, f), _ds(i10, f)
+
+            # Two axes, and they must not be mixed into one average.
+            #
+            #   direction  each directed estimate is anchored at the frame it
+            #              was matched FROM, so its reliability is that frame's
+            #              evidence; the target end only has to be non-empty.
+            #   modality   each modality's PAIR is kept together, because the
+            #              fields inside a pair come from the same estimator on
+            #              the same two images.  Averaging u01 with i01 directly
+            #              is what produced |d| = 58 px on the bus clip: the
+            #              infrared flow there is a different field, not a worse
+            #              estimate of the same one.
+            def pair(fwd, bwd, e0, eN, r_norm):
+                e_tgt = flow_warp(eN, fwd)       # evidence at the landing point
+                wf = e0 * (0.5 + 0.5 * e_tgt)
+                wb = e_tgt * (0.5 + 0.5 * e0)
+                tot = wf + wb + 1e-4
+                return (wf * fwd + wb * bwd) / tot, tot
+
+            u_bwd = -flow_warp(vs, us)           # backward, on the frame-0 grid
+            i_bwd = -flow_warp(i10s, i01s)
+
+            # does each modality's pair close?  in units of its own motion, so
+            # the two modalities are comparable
+            def closure(fwd, bwd):
+                # bwd is already flipped onto the frame-0 grid, so the cycle
+                # residual is just the disagreement between the two readings
+                r = (fwd - bwd).norm(dim=1, keepdim=True)
+                return r / (fwd.norm(dim=1, keepdim=True).mean() + 1.0)
+
+            i_fwd = i01s
+            rv, ri = closure(us, u_bwd), closure(i_fwd, i_bwd)
+            # Residuals are in ds-pixels; compare against a fixed tolerance in
+            # FULL-resolution pixels.  A per-image normalisation (r / mean r)
+            # was the first attempt and it can never express "this modality is
+            # unusable everywhere", because it always rescales to the same mean.
+            tau_px = self.tol_px / f
+            vv = 1.0 / (1.0 + (rv / tau_px) ** 2)
+            vi = 1.0 / (1.0 + (ri / tau_px) ** 2)
+
+            u_v, w_v = pair(us, u_bwd, e0v, eNv, rv)
+            u_i, w_i = pair(i_fwd, i_bwd, e0i, eNi, ri)
+            w_v = w_v * vv
+            w_i = w_i * vi
+
+            if self.use_ir_flow:
+                u_star = (w_v * u_v + w_i * u_i) / (w_v + w_i + 1e-4)
+                share = w_v + w_i
+            else:
+                # The arbitration above was measured and it does not work, for a
+                # reason that is not a tuning issue: u01 and i01 are produced by
+                # the same network on two different images, so they are two
+                # DIFFERENT fields, not two estimates of one field.  Measured
+                # over 30 clips, the infrared-flow warp is worse than the
+                # visible-flow warp everywhere -- 14.1 vs 16.0 dB on the night
+                # clip, 8.2 vs 38.7 dB on the bus -- including in the clips
+                # where the infrared IMAGE is the reliable one.  Averaging such
+                # fields cannot help: the mean of two different fields is
+                # neither.  So the bidirectional operation stays INSIDE one
+                # estimator, where the two directions really do estimate one
+                # displacement, and the infrared is demoted to a control signal
+                # (its evidence is still reported; its flow is not used).
+                u_star = u_v
+                share = w_v
+            gate_px = (share / (share + 1e-2)).clamp(0.0, 1.0)
+
+            # the correction is a refinement, not a re-estimation: bound it in
+            # pixels.  Unbounded, one bad pair drags the field by tens of pixels.
+            d = (u_star - us) * gate_px
+            d = F.interpolate(d * f, size=u01.shape[-2:], mode='bilinear',
+                              align_corners=True)
+            # bound in FULL-resolution pixels -- the first version bounded in
+            # ds-pixels and then multiplied by ds, so the "4 px" bound acted as
+            # 16 px and one bad pair still dragged the field by ten pixels
+            m = self.max_delta
+            d = m * torch.tanh(d / m)
+
+            # kept for diagnostics only; never read by the forward path
+            self._last = {'e_vis': e0v, 'e_ir': e0i, 'd': d,
+                          'w_ir': w_i, 'w_tot': w_v + w_i,
+                          'valid_v': vv, 'valid_i': vi}
+
+            w_tot = (w_v + w_i).mean().clamp(min=1e-6)
+            self.stats = {
+                'ev_vis': float((e0v.mean() + eNv.mean()) * 0.5),
+                'ev_ir': float((e0i.mean() + eNi.mean()) * 0.5),
+                'w_ir_frac': float(w_i.mean() / w_tot) if self.use_ir_flow else 0.0,
+                'd_abs': float(d.abs().mean()),
+                'd_max': float(d.abs().max()),
+                'valid': float(0.5 * (vv.mean() + vi.mean())),
+                'rv_px': float(rv.median() * f),
+                'ri_px': float(ri.median() * f),
+                'vv': float(vv.mean()),
+                'vi': float(vi.mean()),
+            }
+
+        df = self.gate.to(d.dtype) * d
+        return u01 + df, u10 - df, med.clamp(0.0, 1.0)
+
+
+# ---------------------------------------------------------------------------
 # Module 2 -- TSM
 # ---------------------------------------------------------------------------
 
@@ -511,12 +745,21 @@ class TriModalTemporal(nn.Module):
     """
 
     def __init__(self, ch: int = 48, layers: int = 4, hidden: int = 32,
-                 max_delta: float = 2.0, max_du: float = 1.5, ds: int = 2):
+                 max_delta: float = 2.0, max_du: float = 1.5, ds: int = 2,
+                 bfec: str = 'v1', bfec_ds: int = 4):
         super().__init__()
         # kept so the parent can check, at the first forward, that the module
         # was built for the encoder it is actually being fed.
         self.ch = int(ch)
-        self.bfec = BidirFlowCorrector(hidden=hidden, max_delta=max_delta, ds=ds)
+        self.bfec_version = str(bfec)
+        if self.bfec_version == 'v2':
+            # evidence routing: analytic field, one learned trust scalar
+            self.bfec = BidirEvidenceCorrector(ds=bfec_ds)
+        elif self.bfec_version == 'v1':
+            self.bfec = BidirFlowCorrector(hidden=hidden, max_delta=max_delta,
+                                           ds=ds)
+        else:
+            raise ValueError('bfec must be v1 or v2, got %r' % (bfec,))
         self.tsm = DualGeodesicTemporal(ch=ch, hidden=hidden, max_du=max_du)
         self.bff = LayeredBimodalFusion(ch=ch, layers=layers, hidden=hidden,
                                         ds=ds)

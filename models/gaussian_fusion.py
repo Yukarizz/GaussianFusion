@@ -367,6 +367,7 @@ class GaussianFusion(nn.Module):
             max_correct=False,
             tri_module=False, tri_layers=4, tri_hidden=32,
             tri_max_delta=2.0, tri_max_du=1.5, tri_ch=48,
+            tri_bfec='v1', tri_bfec_ds=4,
             alpha_router=False,
             mask_router=False,
             warp_blend=False, warp_blend_init=0.25,
@@ -669,7 +670,8 @@ class GaussianFusion(nn.Module):
         self.tri_module = bool(tri_module)
         self._tri_args = dict(layers=int(tri_layers), hidden=int(tri_hidden),
                               max_delta=float(tri_max_delta),
-                              max_du=float(tri_max_du))
+                              max_du=float(tri_max_du),
+                              bfec=str(tri_bfec), bfec_ds=int(tri_bfec_ds))
         self.tri = None
         if self.tri_module:
             self.tri = TriModalTemporal(ch=int(tri_ch), **self._tri_args)
