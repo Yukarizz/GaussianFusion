@@ -15,7 +15,13 @@ dev = 'cuda:0'; to_t = T.ToTensor(); D = 'data/M3SVD/test'
 CFG = 'configs/train/train-m3svd-tri-v2.yaml'
 MODELS = [('v2', 'save/run_tri_v2/epoch_3.pth', CFG),
           ('du3', 'save/run_tri_du3/epoch_3.pth', 'configs/train/train-m3svd-tri-du3.yaml'),
-          ('ctl3', 'save/run_tri_ctl3/epoch_3.pth', 'configs/train/train-m3svd-tri-ctl3.yaml')]
+          ('ctl3', 'save/run_tri_ctl3/epoch_3.pth', 'configs/train/train-m3svd-tri-ctl3.yaml'),
+          ('combo', 'save/run_tri_combo/epoch_3.pth', 'configs/train/train-m3svd-tri-combo.yaml')]
+if os.environ.get('MODELS'):
+    MODELS = []
+    for spec in os.environ['MODELS'].split(';'):
+        n, c, g = spec.split('|')
+        MODELS.append((n, c, g))
 
 
 def luma(x):
