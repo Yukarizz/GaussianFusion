@@ -295,8 +295,15 @@ def viz_summary(names, summary, tag, viz_dir, path_out):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--ckpt', default='save/run_base2/epoch_3.pth')
-    ap.add_argument('--config', default='configs/train/train-m3svd-base2.yaml')
+    # The active line is baseline + focus: the max-Y baseline with the three
+    # task modules and the focus hint, no alpha override and no layer shift.
+    # 30.659 / 0.9469 / 28.012 / 0.02848 on 30 clips x 3 pairs, gap 8, tau 0.5,
+    # GT = max(Yvis,Yir).  The naive floor is maxY(avg) = 30.712, so this line
+    # is 0.053 dB UNDER the floor and only wins on sharpness (0.02848 vs
+    # 0.02699) -- state that every time the number is quoted.
+    # base2 is still reachable: pass --ckpt save/run_base2/epoch_3.pth     #                                    --config configs/train/train-m3svd-base2.yaml
+    ap.add_argument('--ckpt', default='save/run_tri_v2/best.pth')
+    ap.add_argument('--config', default='configs/train/train-m3svd-tri-v2.yaml')
     ap.add_argument('--gap', type=int, default=8)
     ap.add_argument('--pairs', type=int, default=3)
     ap.add_argument('--scenes', default='', help='comma list; empty = all')
