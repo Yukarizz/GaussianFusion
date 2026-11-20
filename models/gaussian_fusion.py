@@ -345,6 +345,16 @@ class GaussianFusion(nn.Module):
                  # Sub-pixel refinement of the rendered output (models/residual_refine.py):
                  # predicts the flow from the output to its target and warps by it.
                  residual_refine=False,
+                 # Curved-space version of the same head (models/hyperbolic_refine.py).
+                 # The correction is a point of a Poincare ball of radius
+                 # `hyp_radius` px: the bound is on the displacement norm, not on
+                 # each axis, and the metric concentrates resolution near the
+                 # origin where the sub-pixel work lives.
+                 hyperbolic_refine=False,
+                 hyp_radius=2.0,
+                 # Fuse two anchor-consistent candidates by their Einstein
+                 # midpoint, weighted by the forward/backward cycle.
+                 hyp_anchor_w=True,
                  # Coarse-to-fine correction (models/flow_cascade.py): a 1/2-res
                  # cost volume that can reach 8 px, then the +-1 px head.  98% of
                  # the removable error sits beyond 1 px, so one bounded head
@@ -447,10 +457,17 @@ class GaussianFusion(nn.Module):
                                            temp=cascade_temp,
                                            fine_shift=1.0, hidden=32)
             self.residual_refine = True
+        elif self.residual_refine and hyperbolic_refine:
+            from models.hyperbolic_refine import HyperbolicFlowRefiner
+            self.refine_net = HyperbolicFlowRefiner(
+                hidden=32, radius=float(hyp_radius), use_conf=bool(fb_check))
         elif self.residual_refine:
             from models.residual_refine import ResidualFlowRefiner
             self.refine_net = ResidualFlowRefiner(
                 hidden=32, max_shift=1.0, use_conf=bool(fb_check))
+        self.hyperbolic_refine = bool(hyperbolic_refine) and not self.flow_cascade
+        self.hyp_radius = float(hyp_radius)
+        self.hyp_anchor_w = bool(hyp_anchor_w)
         self.fb_check = bool(fb_check)
         self.fb_gate_lo = float(fb_gate_lo)
         self.fb_gate_hi = float(fb_gate_hi)
@@ -467,6 +484,7 @@ class GaussianFusion(nn.Module):
                 sigma=fb_sigma, floor=fb_floor, px=fb_px)
         self._pre_refine = None
         self._res_pred = None
+        self._res_raw = None      # ball point before the gate, for the loss
         self._res_coarse = None
         # Flow self-supervision knobs (see compute_flow_selfsup). They only
         # shape the loss weights, never the network.
@@ -2756,14 +2774,40 @@ class GaussianFusion(nn.Module):
                     st['fb_err_ir'] = float(self._fb['err_ir'].mean())
                     st['fb_occl_ir'] = float(self._fb['occl_ir'].mean())
                     st['fb_route'] = float(self._fb['route'].mean())
+            cf = None if conf is None else conf.float()
             with torch.autocast('cuda', enabled=False):
-                d_res = self.refine_net(output.float(), w0.float(), wn.float(),
-                                        conf)
+                if getattr(self, 'hyperbolic_refine', False):
+                    aw = None
+                    if self.hyp_anchor_w and self._fb is not None:
+                        wv = self._fb['w_vis'].float()
+                        wr = self._fb.get('w_rev_vis')
+                        if wr is not None:
+                            # Never calibrated, so only the ratio is used and the
+                            # refiner clamps it into [0.2, 0.8]; an earlier hard
+                            # selection on the same numbers collapsed at -10 dB.
+                            aw = wv / (wv + wr.float() + 1e-6)
+                    g = None if self._fb_gate is None else self._fb_gate.float()
+                    d_res = self.refine_net(output.float(), w0.float(),
+                                            wn.float(), cf, anchor_w=aw, gate=g)
+                    # the loss must see the ball point, not the gated one: the
+                    # gate is the weight, and teaching a pre-compensated field
+                    # asks the head to divide by it.
+                    self._res_raw = self.refine_net._p_raw
+                    st = self._temporal_stats
+                    st['hyp_gap'] = float((self.refine_net._p_a
+                                           - self.refine_net._p_n).norm(1).mean())
+                    st['hyp_abs'] = float(d_res.norm(dim=1).mean())
+                    st['hyp_w'] = float(aw.mean()) if aw is not None else 0.5
+                else:
+                    d_res = self.refine_net(output.float(), w0.float(),
+                                            wn.float(), conf)
             d_res = d_res.to(output.dtype)
-            if getattr(self, '_fb_gate', None) is not None:
+            if (getattr(self, '_fb_gate', None) is not None
+                    and not getattr(self, 'hyperbolic_refine', False)):
                 # Spending the correction only where the cycle is broken: on
                 # clean geometry the target is 0.14 px and warping by it costs
-                # +0.0007 of error, measured.
+                # +0.0007 of error, measured.  The hyperbolic head applies the
+                # same gate inside, as a fraction of its geodesic budget.
                 d_res = d_res * self._fb_gate
             # detach: this copy only feeds the RIFE target, which is built
             # under no_grad.  Keeping the live tensor here held a second

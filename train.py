@@ -961,7 +961,26 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                 # teaching the head to shift pixels there would inject noise
                 # into the only geometry in the model that has a real label.
                 wmap = getattr(raw_model, '_fb_conf', None)
-                if wmap is None:
+                if getattr(raw_model, 'hyperbolic_refine', False):
+                    # Geodesic regression: the target is pushed into the ball
+                    # first (a soft projection, so a 30 px outlier lands near
+                    # the boundary instead of dragging the field), and the
+                    # distance is measured in the hyperbolic metric, whose
+                    # conformal factor amplifies the deviation as the
+                    # displacement grows.
+                    from models.hyperbolic_refine import hyp_loss
+                    raw = getattr(raw_model, '_res_raw', None)
+                    praw = pred if raw is None else raw.float()
+                    if praw.shape[-2:] != tgt.shape[-2:]:
+                        praw = F.interpolate(praw, size=tgt.shape[-2:],
+                                             mode='bilinear', align_corners=False)
+                    wg = getattr(raw_model, '_fb_gate', None)
+                    wg = None if wg is None else wg.detach().float()
+                    res_loss = hyp_loss(
+                        praw, tgt, wg,
+                        s=float(getattr(raw_model, 'hyp_radius', 2.0)),
+                        delta=1.0)
+                elif wmap is None:
                     res_loss = F.smooth_l1_loss(pred, tgt, beta=0.5)
                 else:
                     # The head is faded out where the cycle is clean, so its
@@ -989,7 +1008,16 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                 # forward overwrites them.
                 raw_model._pre_refine = None
                 raw_model._res_pred = None
+                raw_model._res_raw = None
                 raw_model._res_coarse = None
+                # The refiner also caches the two candidates it fused.  Those
+                # are the same graph as _res_raw, so dropping only the model
+                # attribute would keep a full graph alive between steps -- the
+                # exact shape of the DDP stall we already hit at 10.9 / 11.26 GB.
+                rn = getattr(raw_model, 'refine_net', None)
+                if rn is not None:
+                    for a in ('_p_raw', '_p_a', '_p_n'):
+                        setattr(rn, a, None)
                 raw_model._fb_conf = None
                 raw_model._fb_gate = None
                 if (global_step == 0 and is_main_process()):
