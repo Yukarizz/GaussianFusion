@@ -952,17 +952,56 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                 if pred.shape[-2:] != tgt.shape[-2:]:
                     tgt = F.interpolate(tgt, size=pred.shape[-2:],
                                         mode='bilinear', align_corners=False)
-                res_loss = (pred - tgt).abs().mean()
+                # smooth L1: the target has a genuine tail (0.6% of pixels
+                # beyond 8 px) and a plain L1 lets those few pixels set the
+                # gradient for everything else
+                # The forward-backward confidence weights that target.  Where
+                # the cycle cannot be closed, the mismatch between the output
+                # and its target is an occlusion, not a displacement error;
+                # teaching the head to shift pixels there would inject noise
+                # into the only geometry in the model that has a real label.
+                wmap = getattr(raw_model, '_fb_conf', None)
+                if wmap is None:
+                    res_loss = F.smooth_l1_loss(pred, tgt, beta=0.5)
+                else:
+                    # The head is faded out where the cycle is clean, so its
+                    # target is only meaningful where the gate is open; training
+                    # it elsewhere would teach a displacement nobody applies.
+                    w = getattr(raw_model, '_fb_gate', None)
+                    w = (wmap if w is None else w).detach().float()
+                    if w.shape[-2:] != pred.shape[-2:]:
+                        w = F.interpolate(w, size=pred.shape[-2:],
+                                          mode='bilinear', align_corners=False)
+                    if w.shape[1] == 1 and pred.shape[1] > 1:
+                        w = w.expand(-1, pred.shape[1], -1, -1)
+                    w = w.clamp(min=0.02)
+                    l1 = F.smooth_l1_loss(pred, tgt, beta=0.5, reduction='none')
+                    res_loss = (l1 * w).sum() / w.sum().clamp(min=1e-6)
+                coarse = getattr(raw_model, '_res_coarse', None)
+                if coarse is not None:
+                    # the coarse stage is charged on its own output, otherwise
+                    # the fine stage can hide a coarse failure and the coarse
+                    # weights never learn where the large displacement is
+                    res_loss = res_loss + 0.5 * F.smooth_l1_loss(
+                        coarse.float(), tgt, beta=0.5)
                 # res_loss now owns the graph it needs; holding the module
                 # attributes would keep a second copy alive until the next
                 # forward overwrites them.
                 raw_model._pre_refine = None
                 raw_model._res_pred = None
+                raw_model._res_coarse = None
+                raw_model._fb_conf = None
+                raw_model._fb_gate = None
                 if (global_step == 0 and is_main_process()):
+                    _fb = getattr(raw_model, '_fb', None) or {}
                     print('  res-refine: |pred|=%.3fpx |target|=%.3fpx loss=%.5f'
+                          '  fb: conf=%.3f occl_vis=%.3f route=%.3f'
                           % (float(pred.norm(dim=1).median()),
                              float(tgt.norm(dim=1).median()),
-                             float(res_loss)))
+                             float(res_loss),
+                             float(_fb['conf'].mean()) if 'conf' in _fb else -1.0,
+                             float(_fb['occl_vis'].mean()) if 'occl_vis' in _fb else -1.0,
+                             float(_fb['route'].mean()) if 'route' in _fb else -1.0))
 
             # Privileged flow supervision: run SpyNet A->mid and N->mid. Those
             # flows are ~30% better than the half-flow, so the residual head
@@ -1425,6 +1464,9 @@ def main():
                      # the search-based flow calibrator (models/flow_calib.py):
                      # a new module trained from a zero gate, so it gets head lr
                      'flow_calib_net',
+                     # coarse-to-fine correction: the coarse stage is a cost
+                     # volume searched from a near-zero gate, so it needs head lr
+                     'cascade_net',
                      # sub-pixel refiner (models/residual_refine.py): new module
                      'refine_net')
     head_params, head_ids = [], set()

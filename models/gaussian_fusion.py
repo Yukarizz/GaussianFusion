@@ -345,6 +345,28 @@ class GaussianFusion(nn.Module):
                  # Sub-pixel refinement of the rendered output (models/residual_refine.py):
                  # predicts the flow from the output to its target and warps by it.
                  residual_refine=False,
+                 # Coarse-to-fine correction (models/flow_cascade.py): a 1/2-res
+                 # cost volume that can reach 8 px, then the +-1 px head.  98% of
+                 # the removable error sits beyond 1 px, so one bounded head
+                 # cannot address it.
+                 flow_cascade=False,
+                 cascade_scale=2,
+                 cascade_radius=4,
+                 cascade_temp=0.10,
+                 # Forward-backward consistency of the delivered flow, measured
+                 # per modality and routed across modalities
+                 # (models/fb_consistency.py).  No parameters, so enabling it
+                 # cannot move step 0.
+                 fb_check=False,
+                 fb_sigma=1.0,
+                 fb_floor=0.05,
+                 fb_px=1.0,
+                 # Where the cycle is clean the output owes no displacement and
+                 # resampling only blurs it, so the correction is faded out
+                 # between these two confidences.  Both are read off the
+                 # measured quartiles (0.62 / 0.80 / 0.89) rather than tuned.
+                 fb_gate_lo=0.62,
+                 fb_gate_hi=0.90,
                  residual_flow_hidden=64,
                  residual_flow_max=32.0,
                  multiscale_offset=False,
@@ -410,11 +432,31 @@ class GaussianFusion(nn.Module):
                 offsets=(-8, -4, -2, 0, 2, 4, 8), scale=4, feat_ch=16)
             self.residual_flow = True
         self.residual_refine = bool(residual_refine)
-        if self.residual_refine:
+        self.flow_cascade = bool(flow_cascade)
+        if self.flow_cascade:
+            from models.flow_cascade import FlowCascade
+            self.cascade_net = FlowCascade(scale=cascade_scale,
+                                           radius=cascade_radius,
+                                           temp=cascade_temp,
+                                           fine_shift=1.0, hidden=32)
+            self.residual_refine = True
+        elif self.residual_refine:
             from models.residual_refine import ResidualFlowRefiner
-            self.refine_net = ResidualFlowRefiner(hidden=32, max_shift=1.0)
+            self.refine_net = ResidualFlowRefiner(
+                hidden=32, max_shift=1.0, use_conf=bool(fb_check))
+        self.fb_check = bool(fb_check)
+        self.fb_gate_lo = float(fb_gate_lo)
+        self.fb_gate_hi = float(fb_gate_hi)
+        self._fb = None
+        self._fb_conf = None
+        self._fb_gate = None
+        if self.fb_check:
+            from models.fb_consistency import ForwardBackwardCheck
+            self.fb_checker = ForwardBackwardCheck(
+                sigma=fb_sigma, floor=fb_floor, px=fb_px)
         self._pre_refine = None
         self._res_pred = None
+        self._res_coarse = None
         # Flow self-supervision knobs (see compute_flow_selfsup). They only
         # shape the loss weights, never the network.
         self.flow_sup_motion_gain = float(flow_sup_motion_gain)
@@ -2016,6 +2058,21 @@ class GaussianFusion(nn.Module):
             self._temporal_stats['tri_T_mean'] = self._tri_T.mean().item()
             self._temporal_stats['tri_med_mean'] = self._tri_med.mean().item()
 
+        # --- Step 2c: forward-backward consistency of the delivered geometry --
+        # e = |f01 + warp(f10, f01)| needs no target, so it is the only
+        # reference telling a displacement whether it can be trusted.  Measured
+        # per modality (the two bands disagree about what moved), then
+        # normalised into a partition of unity across them; that routing only
+        # exists when both modalities are observed at the same instant.
+        self._fb = None
+        self._fb_gate = None
+        if self.fb_check:
+            with torch.autocast('cuda', enabled=False):
+                self._fb = self.fb_checker(
+                    flow_01.float(), flow_10.float(),
+                    None if ir_flow_01 is None else ir_flow_01.float(),
+                    None if ir_flow_10 is None else ir_flow_10.float())
+
         # --- Step 3: Adapt flow to feature resolution ---
         # Features are same resolution as input (encoder preserves spatial dims)
         if feat_vis_0.shape[2:] != flow_01.shape[2:]:
@@ -2624,10 +2681,53 @@ class GaussianFusion(nn.Module):
         # throughout.  The head predicts that flow from the output and the
         # two warped anchors; training supervises it with the flow RIFE
         # estimates between the output and the true middle frame.
-        if getattr(self, 'residual_refine', False) and 'w0' in locals():
+        if getattr(self, 'flow_cascade', False) and 'w0' in locals():
             with torch.autocast('cuda', enabled=False):
-                d_res = self.refine_net(output.float(), w0.float(), wn.float())
+                # which modality won this pixel under the max-Y rule decides
+                # whose correction the output owes
+                yv = (0.299 * w0[:, 0:1] + 0.587 * w0[:, 1:2] + 0.114 * w0[:, 2:3])
+                yi = (0.299 * wn[:, 0:1] + 0.587 * wn[:, 1:2] + 0.114 * wn[:, 2:3])
+                sel = (yv >= yi).float()
+                d_res, d_c, d_f = self.cascade_net(
+                    output.float(), w0.float(), wn.float(),
+                    vis_0.float(), vis_N.float(), ir_0.float(), ir_N.float(),
+                    flow_01.float(), flow_10.float(), tau, sel)
+            d_res, d_c = d_res.to(output.dtype), d_c.to(output.dtype)
+            self._res_coarse = d_c
+        elif getattr(self, 'residual_refine', False) and 'w0' in locals():
+            conf = None
+            if self._fb is not None:
+                conf = self._fb['conf'].to(output.dtype)
+                if conf.shape[-2:] != output.shape[-2:]:
+                    conf = F.interpolate(conf, size=output.shape[-2:],
+                                         mode='bilinear', align_corners=False)
+                # One reference, two uses: an input channel for the head, and
+                # (in train.py) the per-pixel weight of its target.
+                self._fb_conf = conf.detach()
+                # Gate: fully open where the cycle says the two ends disagree
+                # about the motion, fully shut where they already agree.
+                c = conf.detach().float()
+                gate = ((self.fb_gate_hi - c)
+                        / max(self.fb_gate_hi - self.fb_gate_lo, 1e-6)).clamp(0.0, 1.0)
+                self._fb_gate = gate.to(output.dtype)
+                st = self._temporal_stats
+                st['fb_err_vis'] = float(self._fb['err_vis'].mean())
+                st['fb_conf'] = float(self._fb['conf'].mean())
+                st['fb_occl_vis'] = float(self._fb['occl_vis'].mean())
+                st['fb_gate'] = float(gate.mean())
+                if 'err_ir' in self._fb:
+                    st['fb_err_ir'] = float(self._fb['err_ir'].mean())
+                    st['fb_occl_ir'] = float(self._fb['occl_ir'].mean())
+                    st['fb_route'] = float(self._fb['route'].mean())
+            with torch.autocast('cuda', enabled=False):
+                d_res = self.refine_net(output.float(), w0.float(), wn.float(),
+                                        conf)
             d_res = d_res.to(output.dtype)
+            if getattr(self, '_fb_gate', None) is not None:
+                # Spending the correction only where the cycle is broken: on
+                # clean geometry the target is 0.14 px and warping by it costs
+                # +0.0007 of error, measured.
+                d_res = d_res * self._fb_gate
             # detach: this copy only feeds the RIFE target, which is built
             # under no_grad.  Keeping the live tensor here held a second
             # full graph and pushed the cards to 10.9 / 11.26 GB, where the

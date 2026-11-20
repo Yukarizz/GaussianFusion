@@ -30,14 +30,16 @@ def _conv(cin, cout, k=3, stride=1):
 class ResidualFlowRefiner(nn.Module):
     """Predict a smooth sub-pixel displacement from the output to its target."""
 
-    def __init__(self, hidden=32, max_shift=1.0):
+    def __init__(self, hidden=32, max_shift=1.0, use_conf=True):
         super().__init__()
         self.max_shift = float(max_shift)
+        self.use_conf = bool(use_conf)
+        cin = 12 if self.use_conf else 11
         # 3 channels for the output, 3 + 3 for the two warped anchors, and two
         # absolute differences: the differences are what tell the head where the
         # output disagrees with a reference, which is the only evidence it has.
         self.net = nn.Sequential(
-            _conv(11, hidden),
+            _conv(cin, hidden),
             _conv(hidden, hidden),
             _conv(hidden, hidden, stride=2),
             _conv(hidden, hidden),
@@ -48,10 +50,16 @@ class ResidualFlowRefiner(nn.Module):
         nn.init.normal_(self.net[-1].weight, std=1e-3)
         nn.init.zeros_(self.net[-1].bias)
 
-    def forward(self, out, w0, wn):
-        x = torch.cat([out, w0, wn,
-                       (out - w0).abs().mean(1, keepdim=True),
-                       (out - wn).abs().mean(1, keepdim=True)], 1)
+    def forward(self, out, w0, wn, conf=None):
+        parts = [out, w0, wn,
+                 (out - w0).abs().mean(1, keepdim=True),
+                 (out - wn).abs().mean(1, keepdim=True)]
+        if self.use_conf:
+            # -1 where the cycle cannot be closed (occlusion, one band blind):
+            # the head is told where its own evidence is unreliable instead of
+            # having to infer that from the images.
+            parts.append(conf if conf is not None else torch.zeros_like(parts[-1]))
+        x = torch.cat(parts, 1)
         d = self.net(x)
         d = F.interpolate(d, size=out.shape[-2:], mode='bilinear',
                           align_corners=False)
