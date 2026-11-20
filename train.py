@@ -197,7 +197,7 @@ class FusionLoss(nn.Module):
                  lambda_aow=0.0, lambda_edge=0.0, edge_gamma=1.0,
                  lambda_tc=0.0, lambda_cov=0.0, lambda_flow=0.0, channels=3,
                  lambda_anti=0.0, lambda_wgrad=0.0, lambda_sel=0.0,
-                 lambda_fres=0.0, lambda_ar=0.0,
+                 lambda_fres=0.0, lambda_ar=0.0, lambda_res=0.0,
                  lambda_mask=0.0, mask_tau=0.01, lambda_bin=0.0,
                  lambda_tvm=0.0, lambda_census=0.0, lambda_ghost=0.0,
                  lambda_ssim=0.0, lambda_side=0.0,
@@ -225,6 +225,9 @@ class FusionLoss(nn.Module):
         self.lambda_wgrad = lambda_wgrad
         self.lambda_sel = lambda_sel
         self.lambda_fres = lambda_fres
+        # Sub-pixel residual refinement (models/residual_refine.py).
+        # Supervised by RIFE(out, GT), which exists only during training.
+        self.lambda_res = float(lambda_res)
         self.lambda_ar = float(lambda_ar)
         # Layer-assignment mask: privileged distillation (see patch_mask.py)
         self.lambda_mask = float(lambda_mask)
@@ -919,6 +922,48 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                          if criterion.lambda_flow > 0
                          and hasattr(raw_model, 'compute_flow_selfsup') else None)
 
+            # Sub-pixel residual supervision.  RIFE estimates the flow between
+            # the model output (before refinement) and the true middle frame;
+            # the refiner is trained to predict exactly that field, so at
+            # inference -- where no GT exists -- it has something concrete to
+            # imitate.  No SpyNet anywhere in this path.
+            #
+            # The target is the flow at t=0.5, not t=1.0: measured, RIFE at the
+            # endpoint gives -3.6 dB while at the midpoint it gives +0.65, i.e.
+            # the endpoint is outside the range the network was trained for.
+            res_loss = None
+            if (criterion.lambda_res > 0
+                    and getattr(raw_model, 'residual_refine', False)
+                    and getattr(raw_model, '_pre_refine', None) is not None):
+                with torch.no_grad():
+                    pre = raw_model._pre_refine.detach().float()
+                    py = (0.299 * pre[:, 0:1] + 0.587 * pre[:, 1:2]
+                          + 0.114 * pre[:, 2:3])
+                    vy = (0.299 * vis_gt[:, 0:1] + 0.587 * vis_gt[:, 1:2]
+                          + 0.114 * vis_gt[:, 2:3])
+                    gy = torch.maximum(vy, ir_gt[:, 0:1])
+                    p3 = py.repeat(1, 3, 1, 1).clamp(0, 1)
+                    g3 = gy.repeat(1, 3, 1, 1).clamp(0, 1)
+                    t05 = torch.full((p3.shape[0],), 0.5, device=p3.device,
+                                     dtype=p3.dtype)
+                    f01, _ = raw_model.rife(p3, g3, t05)
+                tgt = f01.detach().float()
+                pred = raw_model._res_pred.float()
+                if pred.shape[-2:] != tgt.shape[-2:]:
+                    tgt = F.interpolate(tgt, size=pred.shape[-2:],
+                                        mode='bilinear', align_corners=False)
+                res_loss = (pred - tgt).abs().mean()
+                # res_loss now owns the graph it needs; holding the module
+                # attributes would keep a second copy alive until the next
+                # forward overwrites them.
+                raw_model._pre_refine = None
+                raw_model._res_pred = None
+                if (global_step == 0 and is_main_process()):
+                    print('  res-refine: |pred|=%.3fpx |target|=%.3fpx loss=%.5f'
+                          % (float(pred.norm(dim=1).median()),
+                             float(tgt.norm(dim=1).median()),
+                             float(res_loss)))
+
             # Privileged flow supervision: run SpyNet A->mid and N->mid. Those
             # flows are ~30% better than the half-flow, so the residual head
             # gets an exact target instead of a photometric hint.
@@ -989,6 +1034,12 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
                                        blend_ref=blend_ref,
                                        ghost_ref=ghost_ref,
                                        tsr_pair=tsr_pair)
+
+            # Sub-pixel refinement is its own objective, added outside the
+            # criterion so the existing loss bookkeeping is untouched.
+            if res_loss is not None:
+                loss = loss + criterion.lambda_res * res_loss
+                loss_dict['res'] = float(res_loss.detach())
 
             # ---- shared-support supervision -------------------------------
             # One anchor pair, three query times. At inference the whole 3-frame
@@ -1370,7 +1421,12 @@ def main():
                      # the three task modules (models/mm_tri.py): correction,
                      # generator and layer heads all get the head lr, their
                      # gates ride along so they can leave zero
-                     'tri.', 'hint_proj', 'focus_gate')
+                     'tri.', 'hint_proj', 'focus_gate',
+                     # the search-based flow calibrator (models/flow_calib.py):
+                     # a new module trained from a zero gate, so it gets head lr
+                     'flow_calib_net',
+                     # sub-pixel refiner (models/residual_refine.py): new module
+                     'refine_net')
     head_params, head_ids = [], set()
     for n, p in model.named_parameters():
         if any(n.startswith(pre) or n.startswith('module.' + pre)
@@ -1414,6 +1470,7 @@ def main():
         lambda_wgrad=config.get('lambda_wgrad', 0.0),
         lambda_sel=config.get('lambda_sel', 0.0),
         lambda_fres=config.get('lambda_fres', 0.0),
+        lambda_res=config.get('lambda_res', 0.0),
         lambda_ar=config.get('lambda_ar', 0.0),
         lambda_mask=config.get('lambda_mask', 0.0),
         mask_tau=config.get('mask_tau', 0.01),

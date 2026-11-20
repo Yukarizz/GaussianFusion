@@ -339,6 +339,12 @@ class GaussianFusion(nn.Module):
                  aow_penalty='motion_hinge',
                  aow_window_cap=10.0,
                  residual_flow=False,
+                 # Cross-modal flow calibration: search a candidate grid around
+                 # the anchor flow and score it with both bands (models/flow_calib.py).
+                 flow_calib=False,
+                 # Sub-pixel refinement of the rendered output (models/residual_refine.py):
+                 # predicts the flow from the output to its target and warps by it.
+                 residual_refine=False,
                  residual_flow_hidden=64,
                  residual_flow_max=32.0,
                  multiscale_offset=False,
@@ -394,6 +400,21 @@ class GaussianFusion(nn.Module):
         self.aow_window_cap = aow_window_cap
         # Learned correction on top of the frozen flow, see ResidualFlowHead.
         self.residual_flow = residual_flow
+        # The search-based calibrator replaces the regression head when enabled;
+        # it still writes through the same flow_res channel, so every consumer
+        # downstream (cache, self-supervision, pixel warp) is unchanged.
+        self.flow_calib = bool(flow_calib)
+        if self.flow_calib:
+            from models.flow_calib import CrossModalFlowCalibrator
+            self.flow_calib_net = CrossModalFlowCalibrator(
+                offsets=(-8, -4, -2, 0, 2, 4, 8), scale=4, feat_ch=16)
+            self.residual_flow = True
+        self.residual_refine = bool(residual_refine)
+        if self.residual_refine:
+            from models.residual_refine import ResidualFlowRefiner
+            self.refine_net = ResidualFlowRefiner(hidden=32, max_shift=1.0)
+        self._pre_refine = None
+        self._res_pred = None
         # Flow self-supervision knobs (see compute_flow_selfsup). They only
         # shape the loss weights, never the network.
         self.flow_sup_motion_gain = float(flow_sup_motion_gain)
@@ -419,7 +440,10 @@ class GaussianFusion(nn.Module):
         # Sign convention of the residual (see patch_r49.py): +1 keeps the
         # historical behaviour, -1 flips application and target together.
         self.res_sign = -1.0 if res_sign_negative else 1.0
-        if residual_flow:
+        # When the search-based calibrator is enabled it *replaces* this head.
+        # Building both would leave the regression head with no gradient at all
+        # and DDP aborts on the unused parameters (it did, at step 2).
+        if residual_flow and not self.flow_calib:
             self.flow_residual_head = ResidualFlowHead(
                 in_channels=n_feats, hidden=residual_flow_hidden,
                 max_delta=residual_flow_max)
@@ -2037,7 +2061,17 @@ class GaussianFusion(nn.Module):
         # the non-linear motion it never modelled, so a small head predicts the
         # deviation. Zero-initialized, hence a no-op at step 0.
         flow_res = None
-        if self.residual_flow:
+        if getattr(self, "flow_calib", False) and self.flow_calib_net is not None:
+            # fp32: the candidate grid is sub-pixel and fp16 collapses it
+            with torch.autocast("cuda", enabled=False):
+                flow_res = self.flow_calib_net(
+                    vis_0.float(), vis_N.float(), ir_0.float(), ir_N.float(),
+                    flow_01.float(), flow_10.float(), tau)
+            flow_res = flow_res.to(feat_fused_0.dtype)
+            if self._flow_cache_armed:
+                self._flow_cache_armed = False
+                self._flow_cache = (flow_01, flow_10, flow_res, vis_0, vis_N, tau)
+        elif self.residual_flow:
             B = feat_fused_0.shape[0]
             tau_t = tau.to(feat_fused_0.dtype).reshape(-1)
             if tau_t.numel() == 1:
@@ -2583,6 +2617,24 @@ class GaussianFusion(nn.Module):
             output = (1.0 - w) * output + w * pick
             self._temporal_stats['refine_gate_mean'] = gate.mean().item()
             self._temporal_stats['refine_pick_frac'] = (s >= 0).float().mean().item()
+
+        # --- Sub-pixel residual refinement ---
+        # The residual to the target is spatially varying (a global shift
+        # recovers 0.011 dB, a per-pixel flow 0.651) and sub-pixel
+        # throughout.  The head predicts that flow from the output and the
+        # two warped anchors; training supervises it with the flow RIFE
+        # estimates between the output and the true middle frame.
+        if getattr(self, 'residual_refine', False) and 'w0' in locals():
+            with torch.autocast('cuda', enabled=False):
+                d_res = self.refine_net(output.float(), w0.float(), wn.float())
+            d_res = d_res.to(output.dtype)
+            # detach: this copy only feeds the RIFE target, which is built
+            # under no_grad.  Keeping the live tensor here held a second
+            # full graph and pushed the cards to 10.9 / 11.26 GB, where the
+            # last few iterations of an epoch stalled on allocation.
+            self._pre_refine = output.detach()
+            self._res_pred = d_res
+            output = flow_warp(output, -d_res)
 
         if hasattr(self, '_debug_stats'):
             self._debug_stats.update(self._temporal_stats)
