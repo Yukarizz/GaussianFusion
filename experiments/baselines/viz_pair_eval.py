@@ -1,11 +1,11 @@
 """One pair, exactly five things: the anchors, the target, the output before and
-after the sub-pixel flow correction, which of GT / before / after owns each
-edge, and where the metric is computed.
+after the sub-pixel flow correction, their errors on one shared heatmap scale,
+and where the metric is computed.
 
 Layout is fixed -- it is the figure the paper uses:
 
   row 1   visible A | infrared A | visible N | infrared N | GT
-  row 2   before correction | after correction | three-way overlay | metric region
+  row 2   before correction | after correction | error before | error after | metric region
 
 Every panel carries its own number.  Nothing is reported in a table elsewhere:
 the claim is sub-pixel, and a sub-pixel claim is only credible next to the map
@@ -91,7 +91,7 @@ def main():
 
     fig = plt.figure(figsize=(15.6, 7.4))
     top = fig.add_gridspec(2, 1, hspace=0.20)[0].subgridspec(1, 5, wspace=0.06)
-    bot = fig.add_gridspec(2, 1, hspace=0.20)[1].subgridspec(1, 4, wspace=0.06)
+    bot = fig.add_gridspec(2, 1, hspace=0.20)[1].subgridspec(1, 5, wspace=0.06)
 
     # ---------- row 1: what the model receives, and the target
     row1 = [('visible  t=%d' % a0, arr(path(s, 'vis', a0))),
@@ -112,10 +112,10 @@ def main():
     ax.set_title('GT = max(Yvis, Yir)  t=%d\nnever given to the model' % tm,
                  fontsize=9)
 
-    # ---------- row 2: before, after, what changed, where it is scored
-    for j, (name, img, p, pm) in enumerate([
-            ('BEFORE flow correction\nPSNR %.2f   motion %.2f' % (pb, mb_), before, pb, mb_),
-            ('AFTER flow correction\nPSNR %.2f   motion %.2f' % (pa, ma_), after, pa, ma_)]):
+    # ---------- row 2: the two outputs, their errors, where it is scored
+    for j, (name, img) in enumerate([
+            ('BEFORE flow correction\nPSNR %.2f   motion %.2f' % (pb, mb_), before),
+            ('AFTER flow correction\nPSNR %.2f   motion %.2f' % (pa, ma_), after)]):
         ax = fig.add_subplot(bot[0, j])
         ax.imshow(np.clip(img, 0, 1), interpolation='nearest')
         ax.contour(reg.astype(np.float32), levels=[0.5], colors='#00e07a',
@@ -125,29 +125,37 @@ def main():
         if j == 0:
             ax.set_ylabel('output', fontsize=9)
 
-    # Three-way overlay: R = GT, G = before, B = after.  Agreement is grey;
-    # colour appears only where an edge sits in one image and not the others,
-    # which is what a sub-pixel displacement looks like.  The signed difference
-    # map it replaces said how much the error changed but not who moved where.
-    ax = fig.add_subplot(bot[0, 2])
+    # Error heatmaps.  ONE scale for both panels, one shared colourbar: a
+    # per-panel autoscale would make the two look equally bad no matter what the
+    # correction did.  gamma 0.7 lifts the midtones (median error 0.004 against
+    # edge error 0.05 reads as black at gamma 1) and does not move zero.
+    from matplotlib.colors import PowerNorm
     yb, ya = y_np(np.clip(before, 0, 1)), y_np(np.clip(after, 0, 1))
-    tri = np.stack([g, yb, ya], axis=-1)
-    mid = tri.mean(axis=2, keepdims=True)
-    amp = 3.2
-    # A faint GT greyscale stays underneath, so the reader still knows what is
-    # being looked at; the colour is the disagreement added on top of it.
-    tri = np.clip(0.55 * g[..., None] + amp * (tri - mid), 0, 1)
-    ax.imshow(tri, interpolation='nearest')
-    ax.set_xticks([]); ax.set_yticks([])
-    ax.set_title('three-way overlay x%.1f   R=GT  G=before  B=after\n'
-                 'grey=agree   magenta=after met GT\n'
-                 'yellow=after lost GT   cyan=both off\n'
-                 'MAE %.4f->%.4f (%+.1f%%)   PSNR %+.3f   mot %+.2f'
-                 % (amp, eb.mean(), ea.mean(),
-                    100 * (ea.mean() - eb.mean()) / eb.mean(),
-                    pa - pb, ma_ - mb_), fontsize=8.2)
+    eb, ea = np.abs(yb - g), np.abs(ya - g)
+    vmax = float(np.quantile(np.maximum(eb, ea), 0.99))
+    norm = PowerNorm(gamma=0.7, vmin=0.0, vmax=vmax)
+    axes = []
+    for j, (name, e, ttl) in enumerate([
+            ('error  |before - GT|', eb,
+             'error  |before - GT|\nMAE %.4f   p95 %.4f\nshared 0-%.3f, gamma 0.70'
+             % (eb.mean(), np.quantile(eb, 0.95), vmax)),
+            ('error  |after - GT|', ea,
+             'error  |after - GT|\nMAE %.4f (%+.1f%%)\nPSNR %+.3f   mot %+.2f'
+             % (ea.mean(), 100 * (ea.mean() - eb.mean()) / max(eb.mean(), 1e-9),
+                pa - pb, ma_ - mb_))]):
+        ax = fig.add_subplot(bot[0, 2 + j])
+        im = ax.imshow(e, cmap='inferno', norm=norm, interpolation='nearest')
+        ax.contour(reg.astype(np.float32), levels=[0.5], colors='#2ee6c8',
+                   linewidths=0.45, alpha=0.5)
+        ax.set_xticks([]); ax.set_yticks([])
+        ax.set_title(ttl, fontsize=8.6)
+        axes.append(ax)
+    cb = fig.colorbar(im, ax=axes, fraction=0.035, pad=0.015)
+    cb.ax.tick_params(labelsize=7)
+    # no axis label: the note lives in the left title where it cannot be cropped
+    # by the neighbouring panel
 
-    ax = fig.add_subplot(bot[0, 3])
+    ax = fig.add_subplot(bot[0, 4])
     ax.imshow(np.clip(before, 0, 1), interpolation='nearest')
     ax.imshow(np.where(reg, 1.0, np.nan), cmap='autumn', alpha=0.30,
               interpolation='nearest')
