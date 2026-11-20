@@ -74,6 +74,11 @@ class ForwardBackwardCheck(nn.Module):
         out['err_vis'] = ev
         out['w_vis'] = wv
         out['occl_vis'] = (ev > self.px).float()
+        # the reverse direction has its own cycle error; the two agree in the
+        # interior but not at the border, where only one of them is defined
+        erv = fb_error(f10, f01)
+        out['err_rev_vis'] = erv
+        out['w_rev_vis'] = reliability(erv, self.sigma, self.floor)
 
         ei = fb_error(i01, i10)
         if ei is not None:

@@ -367,6 +367,13 @@ class GaussianFusion(nn.Module):
                  # measured quartiles (0.62 / 0.80 / 0.89) rather than tuned.
                  fb_gate_lo=0.62,
                  fb_gate_hi=0.90,
+                 # Fill the flow where the cycle does not close, by diffusing
+                 # trusted neighbours into it (models/flow_fill.py).  Inference
+                 # only in effect: it changes no parameter.
+                 flow_fill=False,
+                 flow_fill_thr=0.5,
+                 flow_fill_iters=16,
+                 flow_fill_scale=4,
                  residual_flow_hidden=64,
                  residual_flow_max=32.0,
                  multiscale_offset=False,
@@ -447,6 +454,10 @@ class GaussianFusion(nn.Module):
         self.fb_check = bool(fb_check)
         self.fb_gate_lo = float(fb_gate_lo)
         self.fb_gate_hi = float(fb_gate_hi)
+        self.flow_fill = bool(flow_fill)
+        self.flow_fill_thr = float(flow_fill_thr)
+        self.flow_fill_iters = int(flow_fill_iters)
+        self.flow_fill_scale = int(flow_fill_scale)
         self._fb = None
         self._fb_conf = None
         self._fb_gate = None
@@ -2072,6 +2083,32 @@ class GaussianFusion(nn.Module):
                     flow_01.float(), flow_10.float(),
                     None if ir_flow_01 is None else ir_flow_01.float(),
                     None if ir_flow_10 is None else ir_flow_10.float())
+
+        # --- Step 2d: repair the flow where the cycle does not close ---
+        # A vector at the frame border often describes content that has already
+        # left the image; there is no correspondence to measure, only an
+        # extrapolation.  Measured on the bus: 12-36 px where the structure
+        # moved 92 px.  Diffusion of trusted neighbours is crude but it removes
+        # the extrapolated vectors instead of letting them place content.
+        if self.flow_fill and self._fb is not None:
+            from models.flow_fill import fill_flow
+            with torch.autocast('cuda', enabled=False):
+                c = self._fb['conf'].float()
+                cr = self._fb['w_rev_vis'].float()
+                flow_01, f1 = fill_flow(flow_01.float(), c, self.flow_fill_thr,
+                                        self.flow_fill_iters, self.flow_fill_scale)
+                flow_10, f2 = fill_flow(flow_10.float(), cr, self.flow_fill_thr,
+                                        self.flow_fill_iters, self.flow_fill_scale)
+                if ir_flow_01 is not None:
+                    ir_flow_01, _ = fill_flow(ir_flow_01.float(), c,
+                                              self.flow_fill_thr,
+                                              self.flow_fill_iters,
+                                              self.flow_fill_scale)
+                    ir_flow_10, _ = fill_flow(ir_flow_10.float(), cr,
+                                              self.flow_fill_thr,
+                                              self.flow_fill_iters,
+                                              self.flow_fill_scale)
+            self._temporal_stats['flow_fill_frac'] = max(f1, f2)
 
         # --- Step 3: Adapt flow to feature resolution ---
         # Features are same resolution as input (encoder preserves spatial dims)
