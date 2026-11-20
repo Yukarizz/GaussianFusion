@@ -1,11 +1,11 @@
 """One pair, exactly five things: the anchors, the target, the output before and
-after the sub-pixel flow correction, where the correction helped, and where the
-metric is computed.
+after the sub-pixel flow correction, which of GT / before / after owns each
+edge, and where the metric is computed.
 
 Layout is fixed -- it is the figure the paper uses:
 
   row 1   visible A | infrared A | visible N | infrared N | GT
-  row 2   before correction | after correction | error removed | metric region
+  row 2   before correction | after correction | three-way overlay | metric region
 
 Every panel carries its own number.  Nothing is reported in a table elsewhere:
 the claim is sub-pixel, and a sub-pixel claim is only credible next to the map
@@ -125,20 +125,27 @@ def main():
         if j == 0:
             ax.set_ylabel('output', fontsize=9)
 
+    # Three-way overlay: R = GT, G = before, B = after.  Agreement is grey;
+    # colour appears only where an edge sits in one image and not the others,
+    # which is what a sub-pixel displacement looks like.  The signed difference
+    # map it replaces said how much the error changed but not who moved where.
     ax = fig.add_subplot(bot[0, 2])
-    delta = eb - ea
-    # pooled over 3x3 so the map shows the trend rather than per-pixel noise;
-    # the numbers in the title are still computed on the raw per-pixel values
-    import cv2
-    ds = cv2.blur(delta.astype(np.float32), (5, 5))
-    sc = max(2.0 * np.median(np.abs(ds)), 1e-4)
-    ax.imshow(np.clip(ds / sc, -1, 1), cmap='RdBu_r', vmin=-1, vmax=1,
-              interpolation='nearest')
+    yb, ya = y_np(np.clip(before, 0, 1)), y_np(np.clip(after, 0, 1))
+    tri = np.stack([g, yb, ya], axis=-1)
+    mid = tri.mean(axis=2, keepdims=True)
+    amp = 3.2
+    # A faint GT greyscale stays underneath, so the reader still knows what is
+    # being looked at; the colour is the disagreement added on top of it.
+    tri = np.clip(0.55 * g[..., None] + amp * (tri - mid), 0, 1)
+    ax.imshow(tri, interpolation='nearest')
     ax.set_xticks([]); ax.set_yticks([])
-    ax.set_title('error removed   blue = better, red = worse\n'
-                 'MAE %.4f -> %.4f (%+.1f%%)   PSNR %+.3f dB   mot %+.2f dB'
-                 % (eb.mean(), ea.mean(), 100 * delta.mean() / eb.mean(),
-                    pa - pb, ma_ - mb_), fontsize=8.6)
+    ax.set_title('three-way overlay x%.1f   R=GT  G=before  B=after\n'
+                 'grey=agree   magenta=after met GT\n'
+                 'yellow=after lost GT   cyan=both off\n'
+                 'MAE %.4f->%.4f (%+.1f%%)   PSNR %+.3f   mot %+.2f'
+                 % (amp, eb.mean(), ea.mean(),
+                    100 * (ea.mean() - eb.mean()) / eb.mean(),
+                    pa - pb, ma_ - mb_), fontsize=8.2)
 
     ax = fig.add_subplot(bot[0, 3])
     ax.imshow(np.clip(before, 0, 1), interpolation='nearest')
