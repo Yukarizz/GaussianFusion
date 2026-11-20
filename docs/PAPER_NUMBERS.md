@@ -99,3 +99,61 @@ CUDA_VISIBLE_DEVICES=0 python eval_tau.py --ckpt save/run_tri_refine/best.pth \
 的机制——反例见 `1230_1154` a0=80：修正前已比下界高 0.024 dB，仍涨 0.519 dB。
 
 复现：`python experiments/diag/diag_refine_attrib.py`（同时落盘 `results_viz/refine/pairs.csv`）
+
+---
+
+## 表 5  前后一致性门控（fbcons vs refine）
+
+`gap=8`，`tau=0.5`，GT = maxy，30 段 × 3 对，同一遍评测。
+
+| | PSNR | SSIM | 运动区 PSNR | 锐度 lap | 该模型自己的下界 |
+|---|---|---|---|---|---|
+| v2（baseline + focus） | 30.659 | 0.9469 | 28.012 | 0.02848 | 30.712 |
+| refine（改动前） | 30.858 | 0.9481 | 28.277 | 0.02835 | 30.765 |
+| fbcons（改动后） | **30.874** | **0.9481** | **28.315** | 0.02844 | 30.752 |
+
+逐对检验（90 对，B − A = fbcons − refine）：
+
+| 量 | 均值 | 中位 | 胜 | t |
+|---|---|---|---|---|
+| PSNR | +0.0160 dB | +0.0221 | 55/90 | +0.75 |
+| 运动区 PSNR | +0.0377 dB | +0.0304 | 53/90 | +1.79 |
+| SSIM | +0.0000 | +0.0001 | 50/90 | +0.03 |
+| 锐度 lap | +0.0001 | +0.0000 | 58/90 | **+2.64** |
+
+按运动幅值分箱（`mean |tau*f01|`）：
+
+| 幅值 px | 对数 | ΔPSNR | Δ运动区 |
+|---|---|---|---|
+| 0–2 | 80 | +0.0076 | +0.0266 |
+| 2–6 | 8 | +0.0558 | +0.0166 |
+| >6 | 2 | +0.1915 | +0.5674 |
+
+三对定性图（before = refine，after = fbcons）：
+
+| 场景 a0 | 运动幅值 | before | after | Δ 全图 | Δ 运动区 |
+|---|---|---|---|---|---|
+| 0118_1803 297 | 6.4 px | 26.068 / 25.620 | 26.399 / 26.432 | **+0.331** | **+0.812** |
+| 1230_1154 262（车停稳） | 0.5 px | 40.119 / 39.563 | 40.308 / 39.721 | +0.188 | +0.158 |
+| 1230_1154 80（有人上车） | 0.9 px | 25.246 / 20.250 | 25.058 / 20.078 | **−0.187** | −0.171 |
+
+复现：
+
+```bash
+python experiments/baselines/paired_ab.py --a save/run_tri_refine/best.pth \
+  --acfg configs/train/train-m3svd-tri-refine.yaml \
+  --b save/run_tri_fbcons/best.pth \
+  --bcfg configs/train/train-m3svd-tri-fbcons.yaml --pairs 3
+python experiments/baselines/viz_pair_eval.py --scene 0118_1803 --a0 297 \
+  --before save/run_tri_refine/best.pth --beforecfg configs/train/train-m3svd-tri-refine.yaml \
+  --after save/run_tri_fbcons/best.pth --aftercfg configs/train/train-m3svd-tri-fbcons.yaml
+```
+
+**这张表能支撑什么**：门控让"几何已经自洽的像素不再被重采样"，锐度是全表唯一
+显著提升的量（t=+2.64，58/90），且运动越大增益越大；`1230_1154 a0=262`
+那个被 refine 破坏 −0.254 dB 的静止帧被救回 +0.188。
+
+**这张表不能支撑什么**：
+- **不能说 PSNR 有提升**：+0.016 dB，t=0.75，55/90，属噪声范围。
+- 不能说门控普适有效：`a0=80` 上它把 refine 的 +0.519 dB 砍掉三分之一。
+- 门控阈值 0.62 / 0.90 是 conf 的实测四分位数，不是调参结果；数据分布变了要重读。
