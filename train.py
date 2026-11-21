@@ -1591,6 +1591,7 @@ def main():
 
     # Resume
     start_epoch = 1
+    _resume_best = None
     if args.resume:
         checkpoint = torch.load(args.resume, map_location=device)
         raw_model = model.module if dist.is_initialized() else model
@@ -1606,11 +1607,22 @@ def main():
                 if is_main_process():
                     log(f'  Warning: optimizer state not loaded due to parameter mismatch: {e}')
         start_epoch = checkpoint['epoch'] + 1
+        _resume_best = checkpoint.get('best_loss', None)
         log(f'Resumed from epoch {start_epoch - 1}')
 
     # Training loop
     timer = Timer()
-    best_loss = float('inf')
+    best_loss = float('inf') if _resume_best is None else float(_resume_best)
+
+    if start_epoch > 1:
+        # Fast-forward the schedule.  One scheduler.step() per completed epoch is
+        # exactly what the uninterrupted run did, because the only thing that
+        # advances it is the call at the end of each epoch.
+        for _ in range(start_epoch - 1):
+            scheduler.step()
+        if is_main_process():
+            log('  scheduler fast-forwarded to epoch %d (lr %.2e)'
+                % (start_epoch, scheduler.get_last_lr()[0]))
     global_step = 0
     use_amp = config.get('use_amp', True)
     scaler = torch.amp.GradScaler('cuda', growth_interval=5000) if use_amp else None
@@ -1707,6 +1719,11 @@ def main():
                     'epoch': epoch,
                     'model': model_state,
                     'optimizer': optimizer.state_dict(),
+                    # both are needed for a faithful resume: the LR schedule is
+                    # derived from epoch, and best.pth must not be overwritten
+                    # by an epoch that is worse than one from before the crash
+                    'loss': train_loss,
+                    'best_loss': best_loss,
                 }
                 torch.save(ckpt, os.path.join(args.save_dir, f'epoch_{epoch}.pth'))
                 wandb.save(os.path.join(args.save_dir, f'epoch_{epoch}.pth'))
