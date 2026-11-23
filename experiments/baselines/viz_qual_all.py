@@ -19,11 +19,20 @@ put in that group at all -- to emit frame t it has to be given frame t -- so its
 column is marked with a dagger and it belongs with the "sees the true frame"
 rows of the table.
 
+Layout: two rows per scene.  The first draws the full frame and boxes the window
+the second row enlarges, so the reader can see where the argument is made.
+
+Only the motion PSNR is printed, inside the image, bottom right, and the motion
+region is the top 10% of |tau*f01| (the table's column uses the top quartile, so
+these per-frame numbers are stricter and not comparable to that column).
+Full-frame PSNR is the wrong number for this figure: on a 640x480 frame the
+methods are within a tenth of a dB overall while the structures differ visibly,
+because the frame is mostly static sky, road and wall.
+
 Every baseline is shown in its strongest form: official output plus the oracle
-linear recalibration y -> ay+b fitted on the target, which is the most any
-post-processing can contribute.  Chroma is shared (every panel takes the CbCr of
-the visible frame at t) so colour cannot carry any part of the comparison; all
-metrics in this paper are luma-only anyway.
+linear recalibration y -> ay+b fitted on the target.  Chroma is shared (every
+panel takes the CbCr of the visible frame at t) so colour cannot carry any part
+of the comparison; all metrics in this paper are luma-only anyway.
 
     CUDA_VISIBLE_DEVICES=0 PYTHONPATH=. python experiments/baselines/viz_qual_all.py
 """
@@ -41,7 +50,7 @@ import numpy as np
 import torch
 import torchvision.transforms as T
 from PIL import Image
-from scipy import ndimage as ndi
+from matplotlib.gridspec import GridSpec
 
 from baselines_m3svd import build
 from demo_fusion import load_model
@@ -50,13 +59,14 @@ from univf_m3svd import UniVF, luma
 
 to_t = T.ToTensor()
 # scene, t, label, crop (y0, x0, h, w).  The crop is chosen by hand on the
-# structure the task is about -- the bus door, the hose nozzle, the crowd -- not
-# by a motion-energy heuristic, which reliably lands on empty sky or a window.
-CASES = [('1230_1154', 357, 'bus', (215, 300, 135, 180)),
-         ('0118_1803', 301, 'smoke', (260, 200, 135, 180)),
-         ('0115_1834', 305, 'night crowd', (280, 270, 135, 180))]
+# structure the task is about -- the bus window frames, the hose nozzle, the
+# walking pedestrians -- not by a motion-energy heuristic, which reliably lands
+# on empty sky or a dark window.
+CASES = [('1230_1154', 102, 'bus', (330, 320, 135, 180)),
+         ('0118_1803', 678, 'smoke', (120, 230, 135, 180)),
+         ('0115_1834', 222, 'night crowd', (250, 200, 135, 180))]
+COLS = ['GT', 'CDDFuse', 'EMMA', 'DCEvo', 'UniVF', 'floor', 'ours']
 OUT = 'results_viz/paper/qual_all.png'
-OUT_ZOOM = 'results_viz/paper/qual_zoom.png'
 
 
 def np_img(x):
@@ -86,20 +96,12 @@ def to3(y, dev):
     return t.repeat(1, 3, 1, 1)
 
 
-def anchor_tile(imgs):
-    """2x2 montage: [V(a) I(a); V(b) I(b)] -- the four inputs, nothing else."""
-    top = np.concatenate([imgs[0], imgs[1]], axis=1)
-    bot = np.concatenate([imgs[2], imgs[3]], axis=1)
-    return np.concatenate([top, bot], axis=0)
-
-
-def crop_box(mag, h=170, w=230):
-    """Window with the most motion energy, not the single peak pixel."""
-    score = ndi.uniform_filter(mag.astype(np.float32), max(h, w))
-    y, x = np.unravel_index(np.argmax(score), score.shape)
-    y0 = int(np.clip(y - h // 2, 0, mag.shape[0] - h))
-    x0 = int(np.clip(x - w // 2, 0, mag.shape[1] - w))
-    return y0, x0, h, w
+def tag(ax, txt):
+    """Number inside the image: a title above the panel competes with the row
+    above it and is read as that row's number."""
+    ax.text(0.965, 0.05, txt, transform=ax.transAxes, fontsize=5.0, color='w',
+            ha='right', va='bottom',
+            bbox=dict(boxstyle='round,pad=0.22', fc='k', ec='none', alpha=0.55))
 
 
 def main():
@@ -109,20 +111,17 @@ def main():
     ap.add_argument('--gap', type=int, default=8)
     ap.add_argument('--methods', default='cddfuse,emma,dcevo')
     ap.add_argument('--out', default=OUT)
-    ap.add_argument('--out-zoom', default=OUT_ZOOM)
     args = ap.parse_args()
-    for p in (args.out, args.out_zoom):
-        os.makedirs(os.path.dirname(p), exist_ok=True)
+    os.makedirs(os.path.dirname(args.out), exist_ok=True)
     dev = 'cuda'
 
     m = load_model(args.ckpt, args.cfg, dev).eval()
     bl = {n: build(n, dev) for n in args.methods.split(',') if n}
     uv = UniVF(dev)
-    order = ['GT'] + [b.name for b in bl.values()] + ['UniVF', 'floor', 'ours']
+    print('%-12s %4s %6s  %s' % ('scene', 't', 'mot px',
+                                 ''.join('%14s' % c for c in COLS)))
 
     rows = []
-    print('%-12s %4s %6s  %s' % ('scene', 't', 'motion',
-                                 ''.join('%10s' % n for n in order)))
     for s, tm, note, cbox in CASES:
         a0, a1 = tm - args.gap // 2, tm + args.gap // 2
 
@@ -135,7 +134,14 @@ def main():
         with torch.inference_mode():
             out = m(v0, i0, v1, i1, scale=(1.0, 1.0), tau=0.5)
             floor = m._warp_base.float().clamp(0, 1)
-            mag = (0.5 * m._flow_cache[0]).norm(dim=1)[0].float().cpu().numpy()
+            f01, _ = m.rife(v0, v1, torch.full((1,), 0.5, device=dev))
+            mag = (0.5 * f01).norm(dim=1)[0].float().cpu().numpy()
+        # moving pixels: the top 10% of |tau*f01| from the frozen interpolator.
+        # Stricter than Table 1's top quartile -- the figure is about the pixels
+        # that actually move, and 25% of a mostly static frame drags the number
+        # back towards the full-frame one.
+        msk = mag >= float(np.quantile(mag, 0.90))
+
         g = maxy_y(arr(dpath(s, 'vis', tm)), arr(dpath(s, 'ir', tm)))
         chroma = Image.open(dpath(s, 'vis', tm)).convert('RGB')
         size = (g.shape[1], g.shape[0])
@@ -143,7 +149,6 @@ def main():
         lum = {'GT': g,
                'floor': y_np(np_img(floor)),
                'ours': y_np(np_img(out))}
-        # single-image fusors: fuse at both anchors, then interpolate the results
         for k, fn in bl.items():
             Fa = fn(y_np(arr(dpath(s, 'vis', a0))), y_np(arr(dpath(s, 'ir', a0))))
             Fb = fn(y_np(arr(dpath(s, 'vis', a1))), y_np(arr(dpath(s, 'ir', a1))))
@@ -157,81 +162,61 @@ def main():
         lum['UniVF'] = np.clip(yu, 0, 1)
 
         rgb = {k: colour(v, chroma, size) for k, v in lum.items()}
-        rgb['inputs'] = anchor_tile([np_img(v0), np_img(i0), np_img(v1), np_img(i1)])
-        p = {k: (None if k == 'GT' else psnr(lum[k], g)) for k in lum}
-        rows.append(dict(scene=s, note=note, t=tm, mag=mag, rgb=rgb, psnr=p,
-                         box=cbox))
+        pm = {k: (None if k == 'GT' else psnr(lum[k][msk], g[msk])) for k in lum}
+        pf = {k: (None if k == 'GT' else psnr(lum[k], g)) for k in lum}
+        rows.append(dict(note=note, t=tm, rgb=rgb, pm=pm, pf=pf, box=cbox, mag=mag))
         print('%-12s %4d %6.1f  %s' % (s, tm, np.median(mag),
-                                       ''.join('%10s' % ('-' if p[k] is None
-                                                         else '%.2f' % p[k])
-                                               for k in order)))
+                                       ''.join('%14s' % ('-' if pm[k] is None else
+                                                         '%.2f/%.2f' % (pf[k], pm[k]))
+                                               for k in COLS)))
 
-    # ---------------------------------------------------------------- figure 1
-    names = ['inputs'] + order
-    fig, ax = plt.subplots(len(rows), len(names),
-                           figsize=(7.0, 1.02 * len(rows) + 0.36))
-    for r, d in enumerate(rows):
-        for c, n in enumerate(names):
-            a = ax[r, c]
-            a.imshow(d['rgb'][n])
-            if n == 'inputs':
-                for lx, ly, lab in ((0.03, 0.97, '$V$'), (0.53, 0.97, '$I$'),
-                                    (0.03, 0.47, '$V$'), (0.53, 0.47, '$I$')):
-                    a.text(lx, ly, lab, transform=a.transAxes, fontsize=5, color='w',
-                           va='top', ha='left',
-                           bbox=dict(boxstyle='square,pad=0.05', fc='k',
-                                     ec='none', alpha=0.45))
-            v = d['psnr'].get(n)
-            num = '' if v is None else ('%.2f dB' % v)
-            if r == 0:
-                head = {'GT': 'GT (max-$Y$)', 'floor': 'warp floor',
-                        'ours': 'ours'}.get(n, n)
-                head = 'UniVF$^\\dagger$' if n == 'UniVF' else head
-                if n == 'inputs':
-                    head = 'inputs\n$t\\!-\\!%d$ | $t\\!+\\!%d$' % (args.gap // 2,
-                                                                  args.gap // 2)
-                a.set_title('%s\n%s' % (head, num) if num else head, fontsize=5.5, pad=3)
-            else:
-                a.set_title(num, fontsize=5.8, pad=2)
+    # --------------------------------------------------------------- the figure
+    # two image rows per scene plus a thin spacer, so the three scenes read as
+    # blocks and the crop row is visibly attached to the frame above it
+    hr = []
+    for i in range(len(rows)):
+        hr += [1.0, 1.0] + ([0.20] if i < len(rows) - 1 else [])
+    fig = plt.figure(figsize=(7.0, 4.05))
+    gs = GridSpec(len(hr), len(COLS), figure=fig, height_ratios=hr,
+                  left=0.075, right=0.995, top=0.925, bottom=0.010,
+                  wspace=0.045, hspace=0.10)
+
+    for i, d in enumerate(rows):
+        r0 = 3 * i
+        y0, x0, h, w = d['box']
+        for c, name in enumerate(COLS):
+            a = fig.add_subplot(gs[r0, c])
+            a.imshow(d['rgb'][name])
+            a.add_patch(plt.Rectangle((x0, y0), w, h, fill=False,
+                                      edgecolor='#ffd35a', lw=0.7))
+            if d['pm'][name] is not None:
+                tag(a, '%.2f' % d['pm'][name])
+            if i == 0:
+                a.set_title('UniVF$^\\dagger$' if name == 'UniVF' else name,
+                            fontsize=5.8, pad=3)
             a.set_xticks([])
             a.set_yticks([])
-        ax[r, 0].text(-0.03, 0.5, '%s\n$t{=}%d$\n%.1f px'
-                      % (d['note'], d['t'], np.median(d['mag'])),
-                      transform=ax[r, 0].transAxes, fontsize=5.8, rotation=0,
-                      ha='right', va='center', linespacing=1.35)
-    fig.subplots_adjust(left=0.085, right=0.995, top=0.885, bottom=0.012,
-                        wspace=0.045, hspace=0.16)
+            if c == 0:
+                a.text(-0.035, 0.5, '%s\n$t{=}%d$' % (d['note'], d['t']),
+                       transform=a.transAxes, fontsize=5.5, rotation=0,
+                       ha='right', va='center', linespacing=1.3)
+
+            b = fig.add_subplot(gs[r0 + 1, c])
+            b.imshow(d['rgb'][name][y0:y0 + h, x0:x0 + w])
+            # no number here: it is the same number, and the enlarged row is for
+            # looking at structure, not for reading a score twice
+            b.set_xticks([])
+            b.set_yticks([])
+            if c == 0:
+                b.text(-0.035, 0.5, '$\\times3.5$', transform=b.transAxes,
+                       fontsize=5.5, rotation=0, ha='right', va='center')
+
     fig.savefig(args.out, dpi=300)
     print('wrote', args.out)
-
-    # ---------------------------------------------------------------- figure 2
-    # the same frames, one 230x170 window around the largest motion, panels 2.2x
-    # larger: at 0.87 in wide the full frames cannot settle an edge-structure
-    # argument, which is the only difference there is to see here.
-    zn = ['GT', 'CDDFuse', 'EMMA', 'DCEvo', 'UniVF', 'ours']
-    fig, ax = plt.subplots(len(rows), len(zn), figsize=(7.0, 1.24 * len(rows) + 0.34))
-    for r, d in enumerate(rows):
-        y0, x0, h, w = d['box']
-        for c, n in enumerate(zn):
-            a = ax[r, c]
-            a.imshow(d['rgb'][n][y0:y0 + h, x0:x0 + w])
-            v = d['psnr'].get(n)
-            num = '' if v is None else ('%.2f dB' % v)
-            if r == 0:
-                head = 'UniVF$^\\dagger$' if n == 'UniVF' else (
-                    'GT (max-$Y$)' if n == 'GT' else n)
-                a.set_title('%s\n%s' % (head, num) if num else head, fontsize=6, pad=3)
-            else:
-                a.set_title(num, fontsize=6, pad=2)
-            a.set_xticks([])
-            a.set_yticks([])
-        ax[r, 0].text(-0.03, 0.5, '%s\n$t{=}%d$' % (d['note'], d['t']),
-                      transform=ax[r, 0].transAxes, fontsize=6, rotation=0,
-                      ha='right', va='center', linespacing=1.3)
-    fig.subplots_adjust(left=0.075, right=0.995, top=0.88, bottom=0.012,
-                        wspace=0.04, hspace=0.13)
-    fig.savefig(args.out_zoom, dpi=300)
-    print('wrote', args.out_zoom)
+    print('panels print motion-region PSNR; our margin over the floor there: '
+          '%+.2f .. %+.2f dB'
+          % (min(r['pm']['ours'] - r['pm']['floor'] for r in rows),
+             max(r['pm']['ours'] - r['pm']['floor'] for r in rows)))
 
 
 if __name__ == '__main__':
