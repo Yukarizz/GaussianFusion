@@ -867,6 +867,11 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
 
         # Forward with AMP (pass full tau tensor for per-sample temporal blending)
         raw_model = model.module if dist.is_initialized() else model
+        # When the flow is measured on the FUSED endpoints, every flow target
+        # must live in the same domain: the visible GT would describe a
+        # displacement between two different images.
+        _gt_flow = (fusion_target(vis_gt, ir_gt)
+                    if getattr(raw_model, 'flow_on_fused', False) else vis_gt)
         # Arm the residual-flow cache for exactly this (first) forward pass.
         if ((criterion.lambda_flow > 0 or criterion.lambda_fres > 0)
                 and hasattr(raw_model, 'arm_flow_selfsup')):
@@ -918,7 +923,7 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
 
             # Residual-flow self-supervision. Must be read before the optional
             # tau2 forward below, which would overwrite the cache.
-            flow_loss = (raw_model.compute_flow_selfsup(vis_gt)
+            flow_loss = (raw_model.compute_flow_selfsup(_gt_flow)
                          if criterion.lambda_flow > 0
                          and hasattr(raw_model, 'compute_flow_selfsup') else None)
 
@@ -1037,10 +1042,21 @@ def train_epoch(model, loader, optimizer, criterion, device, epoch, global_step,
             flow_res_loss = None
             if (criterion.lambda_fres > 0
                     and hasattr(raw_model, 'compute_flow_res_sup')):
-                with torch.no_grad():
-                    fm0 = raw_model.spynet(vis_0, vis_gt)
-                    fm1 = raw_model.spynet(vis_N, vis_gt)
-                flow_res_loss = raw_model.compute_flow_res_sup(fm0, fm1, vis_gt)
+                _ep = (raw_model.get_ep_pair()
+                       if getattr(raw_model, 'flow_on_fused', False) else None)
+                if _ep is not None:
+                    # privileged flow from each FUSED endpoint to the fused GT
+                    with torch.no_grad():
+                        fm0 = raw_model.spynet(_ep[0], _gt_flow)
+                        fm1 = raw_model.spynet(_ep[1], _gt_flow)
+                    flow_res_loss = raw_model.compute_flow_res_sup(
+                        fm0, fm1, _gt_flow)
+                else:
+                    with torch.no_grad():
+                        fm0 = raw_model.spynet(vis_0, vis_gt)
+                        fm1 = raw_model.spynet(vis_N, vis_gt)
+                    flow_res_loss = raw_model.compute_flow_res_sup(
+                        fm0, fm1, vis_gt)
                 if global_step == 0 and is_main_process() and flow_res_loss is not None:
                     st = raw_model.get_flow_res_stats()
                     print('  flow-res: |res|=%.2fpx |target|=%.2fpx loss=%.4f'

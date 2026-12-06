@@ -111,15 +111,21 @@ def main():
     ap.add_argument('--gap', type=int, default=8)
     ap.add_argument('--methods', default='cddfuse,emma,dcevo')
     ap.add_argument('--out', default=OUT)
+    # Columns to omit.  'floor' is our own ablative baseline, not a comparison
+    # method, so it is dropped from the figure of record and its three numbers
+    # are quoted in the text instead.
+    ap.add_argument('--drop', default='')
     args = ap.parse_args()
     os.makedirs(os.path.dirname(args.out), exist_ok=True)
+    drop = {c for c in args.drop.split(',') if c}
+    cols = [c for c in COLS if c not in drop]
     dev = 'cuda'
 
     m = load_model(args.ckpt, args.cfg, dev).eval()
     bl = {n: build(n, dev) for n in args.methods.split(',') if n}
     uv = UniVF(dev)
     print('%-12s %4s %6s  %s' % ('scene', 't', 'mot px',
-                                 ''.join('%14s' % c for c in COLS)))
+                                 ''.join('%14s' % c for c in cols)))
 
     rows = []
     for s, tm, note, cbox in CASES:
@@ -168,7 +174,7 @@ def main():
         print('%-12s %4d %6.1f  %s' % (s, tm, np.median(mag),
                                        ''.join('%14s' % ('-' if pm[k] is None else
                                                          '%.2f/%.2f' % (pf[k], pm[k]))
-                                               for k in COLS)))
+                                               for k in cols)))
 
     # --------------------------------------------------------------- the figure
     # two image rows per scene plus a thin spacer, so the three scenes read as
@@ -177,14 +183,14 @@ def main():
     for i in range(len(rows)):
         hr += [1.0, 1.0] + ([0.20] if i < len(rows) - 1 else [])
     fig = plt.figure(figsize=(7.0, 4.05))
-    gs = GridSpec(len(hr), len(COLS), figure=fig, height_ratios=hr,
+    gs = GridSpec(len(hr), len(cols), figure=fig, height_ratios=hr,
                   left=0.075, right=0.995, top=0.925, bottom=0.010,
                   wspace=0.045, hspace=0.10)
 
     for i, d in enumerate(rows):
         r0 = 3 * i
         y0, x0, h, w = d['box']
-        for c, name in enumerate(COLS):
+        for c, name in enumerate(cols):
             a = fig.add_subplot(gs[r0, c])
             a.imshow(d['rgb'][name])
             a.add_patch(plt.Rectangle((x0, y0), w, h, fill=False,

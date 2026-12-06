@@ -359,11 +359,16 @@ def main():
                 # warp(V0)/warp(VN)/average/mask/maxY(avg) all go wrong.
                 model.arm_flow_selfsup()
                 pred = model(v0, i0, v1, i1, scale=(1.0, 1.0), tau=tau)
-                f01, f10, fres = (model._flow_cache[0], model._flow_cache[1],
-                                  model._flow_cache[2])
+                f01, f10 = model._flow_cache[0], model._flow_cache[1]
                 tt = torch.full((1, 1, 1, 1), tau, device=dev, dtype=v0.dtype)
-                w0 = flow_warp(v0, -(tt * f01 + fres[:, 0:2].to(v0.dtype)))
-                wn = flow_warp(v1, -((1 - tt) * f10 + fres[:, 2:4].to(v0.dtype)))
+                # The naive row is the frozen interpolator's warps and nothing
+                # else.  It used to add the model's learned flow residual, which
+                # made the floor a property of the checkpoint: two checkpoints
+                # then had two different baselines and the margin was not
+                # comparable across them.  The residual now enters the model
+                # once, on the fused frame, so the baseline can be model-free.
+                w0 = flow_warp(v0, -(tt * f01))
+                wn = flow_warp(v1, -((1 - tt) * f10))
                 t1 = torch.full((1,), tau, device=dev)
                 f01, f10, mk, im = model.rife(v0, v1, t1, return_mask=True,
                                               return_image=True)

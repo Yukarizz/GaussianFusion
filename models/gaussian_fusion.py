@@ -339,6 +339,10 @@ class GaussianFusion(nn.Module):
                  aow_penalty='motion_hinge',
                  aow_window_cap=10.0,
                  residual_flow=False,
+                 flow_res_apply='endpoints',
+                 # Re-estimate the anchor flow on the FUSED endpoint frames
+                 # instead of the visible anchors (see Step 4c in forward()).
+                 flow_on_fused=False,
                  # Cross-modal flow calibration: search a candidate grid around
                  # the anchor flow and score it with both bands (models/flow_calib.py).
                  flow_calib=False,
@@ -439,6 +443,29 @@ class GaussianFusion(nn.Module):
         self.aow_window_cap = aow_window_cap
         # Learned correction on top of the frozen flow, see ResidualFlowHead.
         self.residual_flow = residual_flow
+        # Where the learned flow residual is allowed to act.
+        #   'endpoints' (default, historical): added to each anchor's displacement
+        #       before warping -- the correction reaches the pixels through two
+        #       independently warped copies.
+        #   'fused': the endpoints are warped by the frozen flow alone and the
+        #       common part 0.5*(r0+rN) is applied once, to the fused frame.
+        #       Measured on the bus text crop, r0/rn are 0.31/0.27 px but almost
+        #       entirely differential (|r0-rN| 0.41 px, p90 4.1, 3.2 px there)
+        #       with only 0.18 px shared, so under 'endpoints' the two warps are
+        #       pulled ~1 px apart and their mean carries a double image.
+        #   'both' exists only to measure the overlap.
+        #   'flow_only' adds the residual to the FLOW fields (CGM / renderer
+        #       read them) but never to the endpoint pixel warps d0/dN, and
+        #       never as a common-mode shift of the fused frame.  That is the
+        #       right home when the flow is estimated on the fused frames:
+        #       the residual then corrects one image's displacement, and there
+        #       is no second image to be pulled apart.
+        self.flow_res_apply = str(flow_res_apply).lower()
+        self.flow_on_fused = bool(flow_on_fused)
+        self._ep_pair = None
+        if self.flow_res_apply not in ('endpoints', 'fused', 'both', 'flow_only'):
+            raise ValueError('flow_res_apply must be endpoints/fused/both/flow_only, got %r'
+                             % (flow_res_apply,))
         # The search-based calibrator replaces the regression head when enabled;
         # it still writes through the same flow_res channel, so every consumer
         # downstream (cache, self-supervision, pixel warp) is unchanged.
@@ -1045,6 +1072,12 @@ class GaussianFusion(nn.Module):
         self.background = None  # Lazy init on correct device
         self._temporal_reg_loss = None
         self._temporal_stats = {}
+        # Step 4c wrote into the dict that Step 6 just replaced; re-state it so
+        # the trainer can watch what the fused-domain flow actually is.
+        if self.flow_on_fused and self._ep_pair is not None:
+            self._temporal_stats['flow_on_fused'] = 1.0
+            self._temporal_stats['flow_fused_abs'] = getattr(
+                self, '_flow_fused_abs', 0.0)
         self._aux_outputs = {}
         
         # =======================================================
@@ -1874,6 +1907,10 @@ class GaussianFusion(nn.Module):
     def get_flow_res_stats(self):
         return getattr(self, '_flow_res_stats', {})
 
+    def get_ep_pair(self):
+        """The fused endpoint images the flow was measured on (or None)."""
+        return getattr(self, '_ep_pair', None)
+
     @staticmethod
     def _maxy_fuse(v, i):
         """max-Y fusion, chroma from the visible branch.
@@ -2095,7 +2132,11 @@ class GaussianFusion(nn.Module):
         # exists when both modalities are observed at the same instant.
         self._fb = None
         self._fb_gate = None
-        if self.fb_check:
+        # With flow_on_fused the flow that will actually move content is the one
+        # measured on the FUSED frames (Step 4c), which does not exist yet.  The
+        # check is deferred to Step 4d so it grades the geometry in use, not the
+        # visible-anchor geometry that was discarded.
+        if self.fb_check and not self.flow_on_fused:
             with torch.autocast('cuda', enabled=False):
                 self._fb = self.fb_checker(
                     flow_01.float(), flow_10.float(),
@@ -2167,6 +2208,31 @@ class GaussianFusion(nn.Module):
         feat_fused_0 = self.fusion(feat_vis_0, feat_ir_0)   # F_0
         feat_fused_N = self.fusion(feat_vis_N, feat_ir_N)   # F_N
 
+        # --- Step 4c: re-estimate the flow on the FUSED endpoint frames ------
+        # The two bands disagree about what moved (smoke drifts in the visible
+        # band while the heat source behind it does not; a defocused visible
+        # pair invents a displacement the infrared does not have), so the flow
+        # measured on the visible anchors is not the flow that carries the
+        # fused content.  Fuse each endpoint FIRST with the same max-Y rule the
+        # target uses, then let the frozen RIFE measure the displacement
+        # between those two fused frames.  Downstream -- CGM, residual head,
+        # renderer -- then moves one image instead of two disagreeing ones.
+        self._ep_pair = None
+        _cache_0, _cache_N = vis_0, vis_N
+        if self.flow_on_fused:
+            if self.rife is None:
+                raise RuntimeError('flow_on_fused needs the frozen RIFE provider')
+            with torch.no_grad():
+                ep0 = self._maxy_fuse(vis_0, ir_0).detach()
+                epN = self._maxy_fuse(vis_N, ir_N).detach()
+                _fl = self.rife(ep0, epN, tau)
+                flow_01, flow_10 = _fl[0], _fl[1]
+                # one flow now: it already lives on the fused image
+                ir_flow_01 = ir_flow_10 = None
+            self._ep_pair = (ep0, epN)
+            _cache_0, _cache_N = ep0, epN
+            self._flow_fused_abs = flow_01.abs().mean().item()
+
         # --- Step 4b: residual correction to the frozen optical flow ---
         # Downstream, motion is treated as constant-velocity linear (displacement
         # = tau * flow). The flow net is frozen and cannot fix its own error or
@@ -2182,7 +2248,8 @@ class GaussianFusion(nn.Module):
             flow_res = flow_res.to(feat_fused_0.dtype)
             if self._flow_cache_armed:
                 self._flow_cache_armed = False
-                self._flow_cache = (flow_01, flow_10, flow_res, vis_0, vis_N, tau)
+                self._flow_cache = (flow_01, flow_10, flow_res,
+                                    _cache_0, _cache_N, tau)
         elif self.residual_flow:
             B = feat_fused_0.shape[0]
             tau_t = tau.to(feat_fused_0.dtype).reshape(-1)
@@ -2198,13 +2265,24 @@ class GaussianFusion(nn.Module):
             flow_res = self.res_sign * self.flow_residual_head(
                 feat_fused_0, feat_fused_N, flow_01, flow_10, tau_map)
 
+            # --- Step 4d: forward-backward consistency of the FUSED flow -----
+            # e = |f01 + warp(f10, f01)| needs no target, so it is the one
+            # reference that says whether a displacement can be trusted.  It is
+            # evaluated on the fused-anchor flow (not on the learned residual:
+            # the residual is a tau-local correction with no reverse partner,
+            # so feeding it into the cycle would charge it twice).
+            if self.fb_check and self._fb is None:
+                with torch.autocast('cuda', enabled=False):
+                    self._fb = self.fb_checker(
+                        flow_01.float(), flow_10.float(), None, None)
+
             # Hand the tensors to compute_flow_selfsup(); disarm immediately so
             # an optional second (tau2) render cannot overwrite the cache and
             # leave a stale graph alive across steps.
             if self._flow_cache_armed:
                 self._flow_cache_armed = False
                 self._flow_cache = (flow_01, flow_10, flow_res,
-                                    vis_0, vis_N, tau)
+                                    _cache_0, _cache_N, tau)
 
         # --- Step 5: AOW (Motion-Aware Adaptive Offset Window) ---
         # SIREN scores endpoint fused features, yielding a per-pixel window size
@@ -2246,7 +2324,7 @@ class GaussianFusion(nn.Module):
         # --- Step 6: CGM on fused endpoint features -> F_tau ---
         feat_fused_tau = self.temporal_attn(
             feat_fused_0, feat_fused_N, flow_01, flow_10, tau, self.occ_threshold,
-            flow_res=flow_res
+            flow_res=(flow_res if self.flow_res_apply != 'fused' else None)
         )
 
         # ---- Warped-pixel injection ----
@@ -2310,7 +2388,11 @@ class GaussianFusion(nn.Module):
             output = self._render_motion_gaussians(
                 feat_fused_0, feat_fused_N, flow_01, flow_10,
                 scale_h, scale_w, lr_h, lr_w, tau=tau,
-                feat_fused_tau=feat_fused_tau, flow_res=flow_res
+                feat_fused_tau=feat_fused_tau,
+                # the renderer moves the ORIGINAL anchors, so a residual learned
+                # on the fused images must not be added here
+                flow_res=(flow_res if self.flow_res_apply in ('endpoints', 'both')
+                          else None)
             )
             self._gauss_raw = output
         else:
@@ -2324,7 +2406,7 @@ class GaussianFusion(nn.Module):
             t = tau.to(output.dtype).reshape(-1, 1, 1, 1)
             if t.numel() == 1:
                 t = t.expand(output.shape[0], 1, 1, 1)
-            if flow_res is not None:
+            if flow_res is not None and self.flow_res_apply in ('endpoints', 'both'):
                 # Apply the corrected displacement to the base warp as well.
                 # Up to now the residual only reached the attention branch, so
                 # the pixels actually shown never saw the correction. With the
@@ -2548,6 +2630,18 @@ class GaussianFusion(nn.Module):
                     prev_F=self._tri_prev_F)
                 self._temporal_stats.update(getattr(self.tri, 'stats', {}))
             self._warp_base = base
+            # The residual, one application, on the fused frame.  `_warp_base`
+            # stays pure so the ablation ladder in the paper remains
+            # base -> +flow residual -> +res_head -> +sub-pixel refine.
+            base_f = base
+            if flow_res is not None and self.flow_res_apply in ('fused', 'both'):
+                r_c = 0.5 * (flow_res[:, 0:2].to(base.dtype)
+                             + flow_res[:, 2:4].to(base.dtype))
+                base_f = flow_warp(base, -r_c)
+                self._temporal_stats['flow_res_fused_abs'] = r_c.abs().mean().item()
+            # kept for the ablation ladder: the four stages of the output path
+            # are all readable off one forward pass
+            self._base_f = base_f
             if self._warp_pair_armed:
                 # Y-space fused candidates: each endpoint warp passed through
                 # the target's own max-Y rule. The selection loss then asks
@@ -2558,7 +2652,7 @@ class GaussianFusion(nn.Module):
                     torch.max(self._luma(wn), inn[:, 0:1]),
                 )
                 self._warp_pair_armed = False
-            res = self.res_head(torch.cat([output, base, w0, wn, i0, inn], dim=1))
+            res = self.res_head(torch.cat([output, base_f, w0, wn, i0, inn], dim=1))
             if self.res_bandlimit > 1:
                 k = self.res_bandlimit
                 res = F.interpolate(
@@ -2570,10 +2664,10 @@ class GaussianFusion(nn.Module):
             # a mere input channel and it is never supervised to produce an
             # image; anchoring on the render makes it the generator and the head
             # only a colour/detail corrector.
-            _anchor = output if getattr(self, 'res_anchor_gauss', False) else base
+            _anchor = output if getattr(self, 'res_anchor_gauss', False) else base_f
             output = (_anchor + res).clamp(0.0, 1.0)
             if self.chroma_from_base:
-                output = self._swap_chroma(output, base)
+                output = self._swap_chroma(output, base_f)
             if getattr(self, 'y_hard_fuse', False) and self._ir_mid is not None:
                 _yi = self._ir_mid.clamp(0.0, 1.0).to(output.dtype)
                 if _yi.shape[-2:] != output.shape[-2:]:

@@ -42,7 +42,7 @@ for ((RANK=0; RANK<NGPU; RANK++)); do
       --config "$CFG" \
       --save_dir "$SAVE" \
       --gpu 0 \
-      --batch_size 1 \
+      --batch_size ${BATCH:-1} \
       --wandb_offline \
       ${RESUME:+--resume "$RESUME"} \
       >> "$SAVE/rank${RANK}.log" 2>&1 &

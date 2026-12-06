@@ -61,9 +61,16 @@ def search(va, vb, ia, ib, da, db, offsets, scale, temp):
     B = va.shape[0]
     vb_s = sample(vb, db)
     ib_s = sample(ib, db)
-    dk = (da.unsqueeze(1) + offs).reshape(B * K, 2, h, w)
-    ca = (sample(va.repeat_interleave(K, 0), dk) - vb_s.repeat_interleave(K, 0)).abs().mean(1, keepdim=True)
-    ci = (sample(ia.repeat_interleave(K, 0), dk) - ib_s.repeat_interleave(K, 0)).abs().mean(1, keepdim=True)
+    dk = (da.unsqueeze(1) - offs).reshape(B * K, 2, h, w)
+    sa = sample(va.repeat_interleave(K, 0), dk)
+    si = sample(ia.repeat_interleave(K, 0), dk)
+    # normalised cross correlation instead of an L1 difference: the two frames
+    # differ in exposure, so an L1 cost is minimised by whatever offset best
+    # matches brightness, not structure
+    cb = vb_s.repeat_interleave(K, 0)
+    bb = ib_s.repeat_interleave(K, 0)
+    ca = -(F.normalize(sa, dim=1) * F.normalize(cb, dim=1)).sum(1, keepdim=True)
+    ci = -(F.normalize(si, dim=1) * F.normalize(bb, dim=1)).sum(1, keepdim=True)
     cost = (ca + ci).view(B, K, h, w)
     wgt = torch.softmax(-cost / temp, dim=1)
     return (wgt.unsqueeze(2) * offs).sum(1), cost
@@ -75,7 +82,7 @@ def main():
     ap.add_argument("--config", default="configs/train/train-m3svd-tri-v2.yaml")
     ap.add_argument("--clips", type=int, default=12)
     ap.add_argument("--scale", type=int, default=4)
-    ap.add_argument("--temp", type=float, default=0.02)
+    ap.add_argument("--temp", type=float, default=0.01)
     ap.add_argument("--out", default="results_viz/flowgrid")
     args = ap.parse_args()
 
@@ -122,11 +129,11 @@ def main():
             fva, fvb = feat(v0), feat(v1)
             fia, fib = feat(i0), feat(i1)
 
-            s = args.scale
-            da = F.interpolate(tt * f01, size=(hh, ww), mode="bilinear",
-                               align_corners=False) / s
-            db = F.interpolate((1 - tt) * f10, size=(hh, ww), mode="bilinear",
-                               align_corners=False) / s
+            sc = args.scale
+            da = -F.interpolate(tt * f01, size=(hh, ww), mode="bilinear",
+                               align_corners=False) / sc
+            db = -F.interpolate((1 - tt) * f10, size=(hh, ww), mode="bilinear",
+                               align_corners=False) / sc
             da = torch.clamp(da, -32.0, 32.0)
             db = torch.clamp(db, -32.0, 32.0)
 
@@ -135,10 +142,10 @@ def main():
                 (psnr(y_np(maxy(base, wi)), maxy_y(arr(path(s, "vis", tm)), arr(path(s, "ir", tm)))), 0.0))
 
             for name, off_list in sets.items():
-                offs, K = grid(off_list, s, v0.dtype, dev)
+                offs, K = grid(off_list, sc, v0.dtype, dev)
                 r_small, _ = search(fva, fvb, fia, fib, da, db, offs, s, args.temp)
                 r_full = F.interpolate(r_small, size=flow_warp(v0, -tt * f01).shape[-2:],
-                                       mode="bilinear", align_corners=False) * s
+                                       mode="bilinear", align_corners=False) * sc
                 w = np_img(flow_warp(v0, -(tt * f01 + r_full)))
                 g = maxy_y(arr(path(s, "vis", tm)), arr(path(s, "ir", tm)))
                 mag = r_full[0].norm(dim=0).cpu().numpy()

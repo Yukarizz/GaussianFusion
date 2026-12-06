@@ -20,11 +20,11 @@ relaunch () {
   last=$(ls "$SAVE"/epoch_*.pth 2>/dev/null | sed 's/.*epoch_//;s/\.pth$//' | sort -n | tail -1)
   if [ -z "$last" ]; then
     echo "[watch] $(stamp) no epoch checkpoint yet -- restarting from scratch"
-    CFG=$CFG SAVE=$SAVE setsid nohup bash scripts/run_scratch.sh >> "$SAVE/launcher.log" 2>&1 < /dev/null &
+    CFG=$CFG SAVE=$SAVE BATCH=${BATCH:-1} setsid nohup bash scripts/run_scratch.sh >> "$SAVE/launcher.log" 2>&1 < /dev/null &
     return 0
   fi
   echo "[watch] $(stamp) resume from epoch $last"
-  CFG=$CFG SAVE=$SAVE RESUME="$SAVE/epoch_$last.pth" \
+  CFG=$CFG SAVE=$SAVE BATCH=${BATCH:-1} RESUME="$SAVE/epoch_$last.pth" \
     setsid nohup bash scripts/run_scratch.sh >> "$SAVE/launcher.log" 2>&1 < /dev/null &
   return 0
 }

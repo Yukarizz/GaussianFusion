@@ -99,7 +99,8 @@ def main():
                 t1 = torch.full((1,), tau, device=dev)
                 f01, f10, mk, im = model.rife(v0, v1, t1, return_mask=True,
                                               return_image=True)
-                if01, if10 = model.rife(i0, i1, t1)
+                if01, if10, imk, iim = model.rife(i0, i1, t1, return_mask=True,
+                                                  return_image=True)
                 ia0 = np_img(flow_warp(i0, -tt * if01))
                 ia1 = np_img(flow_warp(i1, -((1 - tt) * if10)))
                 mag = (tt * f01).norm(dim=1)[0].cpu().numpy()
@@ -112,8 +113,14 @@ def main():
             cond = {
                 # P1: the real middle frame, both modalities
                 'P1': (y_np(vis_gt), y_np(ir_gt)),
-                # P2: anchors only -- RIFE visible, warped-averaged infrared
+                # P2: anchors only -- RIFE visible, warped-averaged infrared.
+                # This is the row the earlier tables use, and it is what our own
+                # model does to the infrared pair internally.
                 'P2': (y_np(np_img(im)), y_np(0.5 * (ia0 + ia1))),
+                # P2b: both sides get RIFE's full synthesis, each with its own
+                # blend mask.  Stricter than P2 for them, and the answer to
+                # "is your margin just a weaker infrared input".
+                'P2b': (y_np(np_img(im)), y_np(np_img(iim))),
             }
 
             ref = {}
